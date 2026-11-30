@@ -3,7 +3,10 @@
 
 # Except for default project files
 !/.github
+!/.claude
 !/build-aux
+!/docs
+!CLAUDE.md
 !/cmake
 !/data
 !/src
