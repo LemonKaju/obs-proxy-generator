@@ -89,6 +89,7 @@ bool obs_module_load(void)
 {
 	RegisterNullOutput();
 	RegisterGateEncoder();
+	RegisterSyncMuxOutput();
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;

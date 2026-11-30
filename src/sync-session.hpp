@@ -2,7 +2,10 @@
 
 #include <obs.h>
 
+#include "sync-mux-output.hpp"
+
 #include <atomic>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -94,6 +97,16 @@ private:
 
 	std::mutex main_trace_mutex;
 	std::vector<std::pair<int, int64_t>> main_trace;
+
+	/* What the main recording keeps, tracked in its muxer's arrival order. */
+	void ResolvePlanLocked(const char *why);
+	std::shared_ptr<CutPlan> plan = std::make_shared<CutPlan>();
+	std::mutex main_mutex;
+	bool cut_resolved = false;
+	int64_t main_kept_video = 0;
+	int64_t main_first_pts = INT64_MIN;
+	std::deque<int64_t> main_tail_pts;
+	int64_t main_audio_last = INT64_MIN;
 
 	std::atomic<int64_t> main_first_video_dts{INT64_MIN};
 	std::atomic<int64_t> main_video_packets{0};

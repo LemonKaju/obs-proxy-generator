@@ -228,8 +228,10 @@ def make_media(path: Path, fps: int) -> None:
 
 def probe(path: str) -> dict:
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_frames", "-show_entries",
-         "stream=codec_type,nb_read_frames,duration,start_time,width,height:stream_tags=DURATION"
+        # count stored packets, not decodable frames: OBS's own file may hold a
+        # trailing B-frame whose reference was cut off.
+        ["ffprobe", "-v", "error", "-count_packets", "-show_entries",
+         "stream=codec_type,nb_read_packets,duration,start_time,width,height:stream_tags=DURATION"
          ":format=duration",
          "-of", "json", path],
         capture_output=True, text=True, check=True,
@@ -238,7 +240,7 @@ def probe(path: str) -> dict:
     v = next(s for s in j["streams"] if s["codec_type"] == "video")
     a = next((s for s in j["streams"] if s["codec_type"] == "audio"), None)
     return {
-        "frames": int(v.get("nb_read_frames", -1)),
+        "frames": int(v.get("nb_read_packets", -1)),
         "v_dur": parse_dur(v),
         "v_start": float(v.get("start_time") or "nan"),
         "a_dur": parse_dur(a) if a else None,
@@ -373,17 +375,27 @@ def main() -> int:
                 results.append(False)
                 continue
             m, p = probe(main_path), probe(proxy)
-            same = m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
+            same = (m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
+                    and (m["a_dur"] is None or abs(m["a_dur"] - p["a_dur"]) < 0.001))
             line = (f"[{i}] {dur:5.2f}s main={m['frames']}f/{m['v_dur']:.4f}s "
                     f"proxy={p['frames']}f/{p['v_dur']:.4f}s ({p['size']}) "
                     f"a_dur main={m['a_dur']:.4f} proxy={p['a_dur']:.4f} -> {'OK' if same else 'MISMATCH'}")
             if args.codes and m["frames"] > 2:
                 mf, ml = frame_code(main_path, 0), frame_code(main_path, m["frames"] - 1)
                 pf, pl = frame_code(proxy, 0), frame_code(proxy, p["frames"] - 1)
-                aligned = mf == pf and ml == pl and mf >= 0
+                # The proxy holds consecutive frames; when the main recording
+                # has a B-frame hole at its tail, the proxy's last timestamps
+                # are remapped to match, so only its *content* may lag by the
+                # size of that hole.
+                period = 30 * args.fps  # test pattern loops every 30 s
+                # (a loop restart of the media source may repeat a frame, so
+                # only judge the tail when the clip did not wrap)
+                wrapped = pf + p["frames"] - 1 >= period
+                aligned = mf >= 0 and mf == pf and (wrapped or pl == pf + p["frames"] - 1)
+                tail_lag = (ml - pl) % period
                 same = same and aligned
                 line += (f" | src-frame first main={mf} proxy={pf}, last main={ml} proxy={pl} "
-                         f"{'aligned' if aligned else 'SHIFTED'}")
+                         f"(tail content lag {tail_lag}) {'aligned' if aligned else 'SHIFTED'}")
             print(line, flush=True)
             results.append(same)
             time.sleep(1)

@@ -12,6 +12,7 @@
 #include <QMetaObject>
 #include <QTimer>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstring>
 #include <functional>
@@ -261,16 +262,14 @@ bool SyncSession::CreateProxy(uint32_t base_cx, uint32_t base_cy)
 		return false;
 	obs_encoder_set_audio(x->audio_encoder, obs_get_audio());
 
-	const char *main_id = obs_output_get_id(main_output);
-	const char *out_id = (main_id && strcmp(main_id, "mp4_output") == 0) ? "mp4_output" : "ffmpeg_muxer";
-	x->output = obs_output_create(out_id, "proxy-recorder output (Proxy)", nullptr, nullptr);
+	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, "proxy-recorder output (Proxy)", nullptr, nullptr);
 	if (!x->output)
 		return false;
 	obs_output_set_video_encoder(x->output, x->video_encoder);
 	obs_output_set_audio_encoder(x->output, x->audio_encoder, 0);
+	SyncMuxSetPlan(x->output, plan);
 
-	obs_log(LOG_INFO, "[sync] proxy: %ux%u -> %ux%u, x264 CRF30, %s, output %s", base_cx, base_cy, cx, cy, aac,
-		out_id);
+	obs_log(LOG_INFO, "[sync] proxy: %ux%u -> %ux%u, x264 CRF30 no-B, %s", base_cx, base_cy, cx, cy, aac);
 	extras.push_back(std::move(x));
 	return true;
 }
@@ -478,6 +477,9 @@ void SyncSession::StopExtras(bool force)
 		if (!x->started)
 			continue;
 		obs_output_t *out = obs_output_active(x->output) ? x->output : x->null_output;
+		obs_log(LOG_INFO, "[sync] stopping %s (%s, active=%d)%s", x->label.c_str(),
+			out ? obs_output_get_name(out) : "none", out ? (int)obs_output_active(out) : 0,
+			force ? " [force]" : "");
 		if (!out)
 			continue;
 		if (force)
@@ -556,11 +558,66 @@ static void dump_trace(const char *label, std::mutex &m, std::vector<std::pair<i
 	obs_log(LOG_INFO, "[sync] trace %s (us rel. to stop):%s", label, s.c_str());
 }
 
+static const size_t MAIN_TAIL_CAP = 4096;
+static const size_t MAIN_TAIL_GUARD = 64; // > max B-frame reorder depth
+
+void SyncSession::ResolvePlanLocked(const char *why)
+{
+	if (cut_resolved)
+		return;
+	cut_resolved = true;
+
+	std::vector<int64_t> tail(main_tail_pts.begin(), main_tail_pts.end());
+	std::sort(tail.begin(), tail.end());
+	/* The oldest entries of a decode-order window may miss frames that were
+	 * reordered before it; drop them (those frames are long written). */
+	if ((int64_t)tail.size() == (int64_t)MAIN_TAIL_CAP)
+		tail.erase(tail.begin(), tail.begin() + MAIN_TAIL_GUARD);
+
+	int64_t holes = 0;
+	for (size_t i = 0; i < tail.size(); i++) {
+		int64_t expect = main_kept_video - (int64_t)tail.size() + (int64_t)i;
+		if (tail[i] != expect)
+			holes++;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(plan->mutex);
+		plan->video_count = main_kept_video;
+		plan->video_tail_pts = std::move(tail);
+		plan->audio_last_sys_dts = main_audio_last;
+		plan->resolved = true;
+	}
+	obs_log(LOG_INFO, "[sync] main cut resolved (%s): %lld frames, %lld tail frames off-grid, last audio dts %lld",
+		why, (long long)main_kept_video, (long long)holes, (long long)main_audio_last);
+}
+
 void SyncSession::OnMainPacket(obs_output_t *, struct encoder_packet *pkt, struct encoder_packet_time *, void *param)
 {
 	auto *self = static_cast<SyncSession *>(param);
 	TracePacket(self->main_trace_mutex, self->main_trace, pkt);
 	count_packet(pkt, self->main_first_video_dts, self->main_video_packets, self->stop_called_ns);
+
+	/* Mirror ffmpeg_muxer / mp4_output: once stopping, the first packet (in
+	 * arrival order) with sys_dts >= stop_ts ends the file. */
+	std::lock_guard<std::mutex> lock(self->main_mutex);
+	if (self->cut_resolved)
+		return;
+	const uint64_t stop = self->stop_called_ns.load();
+	if (stop && pkt->sys_dts_usec >= (int64_t)(stop / 1000)) {
+		self->ResolvePlanLocked("first packet past stop");
+		return;
+	}
+	if (pkt->type == OBS_ENCODER_VIDEO) {
+		if (self->main_first_pts == INT64_MIN)
+			self->main_first_pts = pkt->pts;
+		self->main_kept_video++;
+		self->main_tail_pts.push_back(pkt->pts - self->main_first_pts);
+		if (self->main_tail_pts.size() > MAIN_TAIL_CAP)
+			self->main_tail_pts.pop_front();
+	} else if (pkt->track_idx == 0 && pkt->sys_dts_usec > self->main_audio_last) {
+		self->main_audio_last = pkt->sys_dts_usec;
+	}
 }
 
 void SyncSession::OnExtraPacket(obs_output_t *, struct encoder_packet *pkt, struct encoder_packet_time *, void *param)
@@ -599,6 +656,18 @@ void SyncSession::OnMainStopped()
 		stop_called_ns = os_gettime_ns();
 		StopExtras(true);
 	}
+	{
+		std::lock_guard<std::mutex> lock(main_mutex);
+		ResolvePlanLocked("main output stopped");
+	}
+	/* Our outputs finalize as soon as they have every packet the plan needs;
+	 * if their encoders stall, write what is there after a grace period. */
+	QTimer::singleShot(5000, QCoreApplication::instance(), [self = shared_from_this()] {
+		for (auto &x : self->extras) {
+			if (!x->is_gate && x->output && obs_output_active(x->output))
+				SyncMuxFinalizeNow(x->output);
+		}
+	});
 	queue_reap();
 }
 
