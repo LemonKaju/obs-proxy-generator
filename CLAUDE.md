@@ -37,12 +37,40 @@ cmake --build --preset windows-x64
 - C++ (Qt6 Widgets) で設定ダイアログ、`obs-frontend-api` でツールメニュー登録とフロントエンドイベント購読。
 - 同期トリガー: `OBS_FRONTEND_EVENT_RECORDING_STARTING/STOPPING`、配信同期は `STREAMING_*`。
 - 追加出力は「同じ `video_t` / `audio_t` から自前の encoder + output を作る」。スケーリングはエンコーダー側
-  (`obs_encoder_set_scaled_size` + `obs_encoder_set_gpu_scale_type`) を優先検討。
-- フレーム一致の候補手段（未検証。最初の技術検証で決める）:
-  1. エンコーダーグループ (OBS 31 以降の multitrack 用 API) で録画エンコーダーと開始フレームを揃える
-  2. 録画出力の最初のパケット PTS を基準に、追加出力側で前後のフレームを落とす/揃える
-  3. 停止時は録画出力の最終 PTS に合わせて追加出力を止める
+  (`obs_encoder_set_scaled_size` + `obs_encoder_set_gpu_scale_type`)。
 - 設定は `obs_module_config_path()` 配下に JSON で保存。
+
+## フレーム同期の仕組み（2026-12-01 技術検証済み、`src/sync-session.*`）
+
+- **開始**: エンコーダーグループ (OBS 31+ `obs_encoder_group_*`) にメイン録画エンコーダー + 追加エンコーダー + ゲートを入れる。
+  - メインのエンコーダーは STARTING 時点では出力に未設定のことがあるため、プロファイル設定から名前
+    (`simple_video_recording` / `simple_video_stream` / `advanced_video_recording` / `advanced_video_stream`) で引く。
+  - 追加出力の開始は Qt の QueuedConnection で「メインの obs_output_start の後」に回す
+    （`obs_queue_task(OBS_TASK_UI)` は UI スレッドから呼ぶと同期実行されるので不可）。
+  - **ゲート必須**: libobs は最後のメンバーが開始した直後の tick を start_timestamp にするが、その tick までに
+    active 判定されていなかった（新規作成の GPU スケール）ミックスはそのフレームを受け取れず、永久に待ち続ける。
+    何もしない 64x36 のゲートエンコーダーを最後（約100ms後）に開始し、レースに負けうるのをゲートだけにする。
+  - 追加出力が開始に失敗してもグループを満たすため、null 出力で代わりにエンコーダーを回す（メイン録画を止めないため）。
+  - グループは全員開始後に `obs_encoder_group_destroy`（全員停止時に実破棄）。`obs_encoder_set_group(enc, NULL)` は
+    エンコーダー側のポインタを消さないので使わない。
+  - 前回の追加出力が止まり切る前にメインが再開すると、古いグループの start_timestamp を待ってメインが止まる。
+    STARTING で前回分を force stop + 待機して防ぐ。
+- **停止**: メイン出力の "stopping" シグナル（`obs_output_stop` 内で同期的に、メインの stop_ts 採取直前に呼ばれる）で
+  追加出力を止める。ビデオ tick 直前 2ms 以内なら tick 通過まで待ってから止める（両者の stop_ts を同じフレーム区間に置く）。
+- **検証結果 (OBS 33.0.3 / simple / mkv / x264, 60fps)**: 総フレーム数 10/10 一致、先頭フレーム 10/10 一致。
+- **未解決: 末尾の完全一致**。muxer は「到着順で最初に dts >= stop_ts のパケットが来た所」で切るため、
+  - メインが B フレームありだと末尾の PTS に穴が開く（尺が 1〜2 フレーム伸びる。x264 では 7/10 回）
+  - メインは映像遅延が大きく、停止直前の音声パケットを 1 つ取りこぼす（毎回）
+  → メインの実際の採用集合はパケットコールバックの到着順から正確に計算できる。追加出力側は末尾を保留し、
+  メインの採用集合（映像フレーム数・PTS、音声の最終 dts）に合わせて書き出す必要がある（自前の出力が必要）。
+- 追加出力のエンコーダーは B フレーム無効（例: x264opts `bframes=0`）にする。
+
+## テスト
+
+- `py -I tools/test/obs_harness.py --variant simple-mkv --runs 10 --codes`
+  - `.test/obs33` に OBS をポータブルコピーして使う（ユーザーの OBS 設定に触れない）。obs-websocket は
+    ポータブル側の設定でのみ有効化（ポート 4466、ランダムパスワード）。
+  - テスト映像はフレーム番号を 16 本の白黒ストライプで描いたもの。先頭/末尾フレームの番号を両ファイルで比較する。
 
 ## 作業ルール
 

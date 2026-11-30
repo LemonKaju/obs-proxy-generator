@@ -6,6 +6,7 @@
 !/.claude
 !/build-aux
 !/docs
+!/tools
 !CLAUDE.md
 !/cmake
 !/data
@@ -27,3 +28,6 @@
 
 # Exclude CMake build number cache
 /cmake/.CMakeBuildNumber
+
+# Python bytecode
+__pycache__/

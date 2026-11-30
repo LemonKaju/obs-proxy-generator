@@ -1,0 +1,405 @@
+"""Headless frame-sync test harness for obs-proxy-recorder.
+
+Drives a *portable* OBS copy through obs-websocket (stdlib-only client),
+records several clips of random length, and checks with ffprobe that each
+proxy has exactly the same frame count / duration as the main recording.
+
+Usage:
+  py -I tools/test/obs_harness.py --obs .test/obs33 --runs 5 --variant simple-mkv
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import random
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+PORT = 4466
+
+# --------------------------------------------------------------------------
+# Minimal websocket client (RFC 6455, text frames only)
+
+
+class WS:
+    def __init__(self, host: str, port: int):
+        self.sock = socket.create_connection((host, port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Protocol: obswebsocket.json\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("handshake failed")
+            resp += chunk
+        head, self.buf = resp.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise ConnectionError(head.decode(errors="replace"))
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, obj) -> None:
+        data = json.dumps(obj).encode()
+        header = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        header += mask
+        self.sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self):
+        while True:
+            b1, b2 = self._recv_exact(2)
+            op = b1 & 0x0F
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv_exact(8))[0]
+            payload = self._recv_exact(n)
+            if op == 0x1:
+                return json.loads(payload)
+            if op == 0x8:
+                raise ConnectionError("server closed")
+            # ping/pong/binary ignored
+
+
+class OBS:
+    def __init__(self, password: str):
+        self.ws = WS("127.0.0.1", PORT)
+        hello = self.ws.recv()
+        ident = {"rpcVersion": 1, "eventSubscriptions": 0}
+        auth = hello["d"].get("authentication")
+        if auth:
+            secret = base64.b64encode(hashlib.sha256((password + auth["salt"]).encode()).digest())
+            ident["authentication"] = base64.b64encode(
+                hashlib.sha256(secret + auth["challenge"].encode()).digest()
+            ).decode()
+        self.ws.send({"op": 1, "d": ident})
+        msg = self.ws.recv()
+        assert msg["op"] == 2, msg
+        self.n = 0
+
+    def call(self, rtype: str, data: dict | None = None, check: bool = True):
+        self.n += 1
+        rid = str(self.n)
+        self.ws.send({"op": 6, "d": {"requestType": rtype, "requestId": rid, "requestData": data or {}}})
+        while True:
+            msg = self.ws.recv()
+            if msg["op"] == 7 and msg["d"]["requestId"] == rid:
+                st = msg["d"]["requestStatus"]
+                if check and not st["result"]:
+                    raise RuntimeError(f"{rtype} failed: {st}")
+                return msg["d"].get("responseData", {})
+
+
+# --------------------------------------------------------------------------
+# Portable OBS configuration
+
+VARIANTS = {
+    # name: (output mode, recording format, simple RecQuality)
+    "simple-mkv": ("Simple", "mkv", "Small"),
+    "simple-hmp4": ("Simple", "hybrid_mp4", "Small"),
+    "simple-stream-mkv": ("Simple", "mkv", "Stream"),
+    "adv-mkv": ("Advanced", "mkv", None),
+    "adv-hmp4": ("Advanced", "hybrid_mp4", None),
+}
+
+
+def write_ini(path: Path, sections: dict[str, dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for sec, kv in sections.items():
+        lines.append(f"[{sec}]")
+        lines += [f"{k}={v}" for k, v in kv.items()]
+        lines.append("")
+    # OBS reads ini files as UTF-8 with BOM
+    path.write_text("\n".join(lines), encoding="utf-8-sig")
+
+
+def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str) -> None:
+    mode, fmt, quality = VARIANTS[variant]
+    cfg = obs_root / "config" / "obs-studio"
+    write_ini(
+        cfg / "global.ini",
+        {"General": {"EnableAutoUpdates": "false", "InfoIncrement": -1, "Pre33.0Migrated": "true",
+                     "LastVersion": 553648131}},
+    )
+    write_ini(
+        cfg / "user.ini",
+        {
+            "General": {"FirstRun": "true", "EnableAutoUpdates": "false"},
+            "Basic": {"Profile": "Test", "ProfileDir": "Test", "SceneCollection": "Test",
+                      "SceneCollectionFile": "Test.json", "ConfigOnNewProfile": "false"},
+            "BasicWindow": {"WarnBeforeStartingStream": "false", "WarnBeforeStoppingStream": "false",
+                            "WarnBeforeStoppingRecord": "false", "SysTrayEnabled": "false"},
+        },
+    )
+    rec = str(rec_dir).replace("\\", "/")
+    write_ini(
+        cfg / "basic" / "profiles" / "Test" / "basic.ini",
+        {
+            "General": {"Name": "Test"},
+            "Video": {"BaseCX": 1920, "BaseCY": 1080, "OutputCX": 1920, "OutputCY": 1080,
+                      "FPSType": 0, "FPSCommon": fps},
+            "Output": {"Mode": mode},
+            "SimpleOutput": {"FilePath": rec, "RecFormat2": fmt, "RecQuality": quality or "Small",
+                             "RecEncoder": "x264", "StreamEncoder": "x264"},
+            "AdvOut": {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
+                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": 1},
+        },
+    )
+    ws = cfg / "plugin_config" / "obs-websocket" / "config.json"
+    ws.parent.mkdir(parents=True, exist_ok=True)
+    ws.write_text(json.dumps({"alerts_enabled": False, "auth_required": True, "first_load": False,
+                              "server_enabled": True, "server_password": password,
+                              "server_port": PORT}))
+
+
+def deploy_plugin(obs_root: Path) -> None:
+    dll = REPO / "build_x64" / "RelWithDebInfo" / "obs-proxy-recorder.dll"
+    dst = obs_root / "obs-plugins" / "64bit"
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst / dll.name).write_bytes(dll.read_bytes())
+    pdb = dll.with_suffix(".pdb")
+    if pdb.exists():
+        (dst / pdb.name).write_bytes(pdb.read_bytes())
+    data_dst = obs_root / "data" / "obs-plugins" / "obs-proxy-recorder" / "locale"
+    data_dst.mkdir(parents=True, exist_ok=True)
+    for f in (REPO / "data" / "locale").glob("*.ini"):
+        (data_dst / f.name).write_bytes(f.read_bytes())
+
+
+BITS = 16
+
+
+def make_media(path: Path, fps: int) -> None:
+    """Test pattern whose frame index is drawn as 16 vertical black/white
+    stripes (LSB on the left), readable even after downscaling."""
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    src = (f"color=c=gray:s={BITS}x1:r={fps}:d=30,format=gray,"
+           f"geq=lum='255*mod(floor(N/pow(2\\,X))\\,2)',"
+           f"scale=1920:1080:flags=neighbor,format=yuv420p")
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y",
+         "-f", "lavfi", "-i", src,
+         "-f", "lavfi", "-i", "sine=frequency=1000:beep_factor=4:duration=30",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-shortest", str(path)],
+        check=True,
+    )
+
+
+# --------------------------------------------------------------------------
+# Verification
+
+
+def probe(path: str) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+         "stream=codec_type,nb_read_frames,duration,start_time,width,height:stream_tags=DURATION"
+         ":format=duration",
+         "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    j = json.loads(out)
+    v = next(s for s in j["streams"] if s["codec_type"] == "video")
+    a = next((s for s in j["streams"] if s["codec_type"] == "audio"), None)
+    return {
+        "frames": int(v.get("nb_read_frames", -1)),
+        "v_dur": parse_dur(v),
+        "v_start": float(v.get("start_time") or "nan"),
+        "a_dur": parse_dur(a) if a else None,
+        "fmt_dur": float(j["format"].get("duration") or "nan"),
+        "size": f'{v.get("width")}x{v.get("height")}',
+    }
+
+
+def frame_code(path: str, idx: int) -> int:
+    """Decode the stripe-encoded source frame number shown in frame `idx`."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-vf",
+         f"select=eq(n\\,{idx}),scale={BITS}:1:flags=area,format=gray",
+         "-frames:v", "1", "-f", "rawvideo", "-"],
+        capture_output=True, check=True,
+    ).stdout
+    if len(raw) < BITS:
+        return -1
+    return sum((1 << i) for i in range(BITS) if raw[i] >= 128)
+
+
+def parse_dur(s: dict) -> float:
+    if s.get("duration"):
+        return float(s["duration"])
+    tag = (s.get("tags") or {}).get("DURATION")
+    if tag:
+        h, m, sec = tag.split(":")
+        return int(h) * 3600 + int(m) * 60 + float(sec)
+    return float("nan")
+
+
+def proxy_path_for(main: str) -> str:
+    p = Path(main)
+    return str(p.parent / "Proxies" / f"{p.stem}_Proxy{p.suffix}")
+
+
+def wait_file_stable(path: str, timeout: float = 30) -> bool:
+    end = time.time() + timeout
+    last = -1
+    while time.time() < end:
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            if size == last and size > 0:
+                try:
+                    probe(path)
+                    return True
+                except Exception:
+                    pass
+            last = size
+        time.sleep(0.5)
+    return False
+
+
+# --------------------------------------------------------------------------
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--obs", default=str(REPO / ".test" / "obs33"))
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--variant", default="simple-mkv", choices=sorted(VARIANTS))
+    ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--min", type=float, default=2.0)
+    ap.add_argument("--max", type=float, default=8.0)
+    ap.add_argument("--codes", action="store_true",
+                    help="also decode the source frame number of first/last frames")
+    args = ap.parse_args()
+
+    obs_root = Path(args.obs).resolve()
+    work = REPO / ".test" / "work"
+    rec_dir = work / "rec" / args.variant
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    media = work / f"framecode_{args.fps}.mp4"
+    make_media(media, args.fps)
+
+    password = secrets.token_urlsafe(18)
+    configure(obs_root, rec_dir, args.variant, args.fps, password)
+    deploy_plugin(obs_root)
+
+    exe = obs_root / "bin" / "64bit" / "obs64.exe"
+    proc = subprocess.Popen(
+        [str(exe), "--portable", "--multi", "--disable-shutdown-check", "--disable-updater",
+         "--disable-missing-files-check"],
+        cwd=exe.parent,
+    )
+    results = []
+    try:
+        obs = None
+        for _ in range(60):
+            try:
+                obs = OBS(password)
+                break
+            except OSError:
+                time.sleep(1)
+        if not obs:
+            print("could not connect to obs-websocket")
+            return 2
+        for _ in range(60):
+            try:
+                obs.call("GetVersion")
+                obs.call("GetInputList")
+                break
+            except RuntimeError:
+                time.sleep(1)
+
+        # Strip global audio devices (do not capture the host's real audio),
+        # add the test pattern.
+        for inp in obs.call("GetInputList")["inputs"]:
+            if inp["inputKind"].startswith("wasapi"):
+                obs.call("RemoveInput", {"inputName": inp["inputName"]}, check=False)
+        scene = obs.call("GetCurrentProgramScene")["currentProgramSceneName"]
+        names = {i["inputName"] for i in obs.call("GetInputList")["inputs"]}
+        media_settings = {"local_file": str(media), "looping": True, "is_local_file": True}
+        if "Test Pattern" not in names:
+            obs.call("CreateInput", {"sceneName": scene, "inputName": "Test Pattern",
+                                     "inputKind": "ffmpeg_source", "inputSettings": media_settings,
+                                     "sceneItemEnabled": True})
+        else:
+            obs.call("SetInputSettings", {"inputName": "Test Pattern", "inputSettings": media_settings})
+        time.sleep(3)
+
+        rng = random.Random()
+        for i in range(args.runs):
+            dur = rng.uniform(args.min, args.max)
+            obs.call("StartRecord")
+            time.sleep(dur)
+            main_path = obs.call("StopRecord")["outputPath"]
+            proxy = proxy_path_for(main_path)
+            ok = wait_file_stable(main_path) and wait_file_stable(proxy)
+            if not ok:
+                print(f"[{i}] missing/unfinished file: {main_path} / {proxy}")
+                results.append(False)
+                continue
+            m, p = probe(main_path), probe(proxy)
+            same = m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
+            line = (f"[{i}] {dur:5.2f}s main={m['frames']}f/{m['v_dur']:.4f}s "
+                    f"proxy={p['frames']}f/{p['v_dur']:.4f}s ({p['size']}) "
+                    f"a_dur main={m['a_dur']:.4f} proxy={p['a_dur']:.4f} -> {'OK' if same else 'MISMATCH'}")
+            if args.codes and m["frames"] > 2:
+                mf, ml = frame_code(main_path, 0), frame_code(main_path, m["frames"] - 1)
+                pf, pl = frame_code(proxy, 0), frame_code(proxy, p["frames"] - 1)
+                aligned = mf == pf and ml == pl and mf >= 0
+                same = same and aligned
+                line += (f" | src-frame first main={mf} proxy={pf}, last main={ml} proxy={pl} "
+                         f"{'aligned' if aligned else 'SHIFTED'}")
+            print(line, flush=True)
+            results.append(same)
+            time.sleep(1)
+    finally:
+        # Close OBS gracefully (WM_CLOSE) so logs/configs are flushed.
+        subprocess.run(["pwsh", "-NoProfile", "-Command",
+                        f"(Get-Process -Id {proc.pid}).CloseMainWindow() | Out-Null"], check=False)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    passed = sum(results)
+    print(f"{args.variant}: {passed}/{len(results)} runs matched")
+    return 0 if results and passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
