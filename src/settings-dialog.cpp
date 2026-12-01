@@ -272,10 +272,10 @@ void SettingsDialog::SelectRow(int row)
 {
 	current = -1;
 	list->setCurrentRow(row);
-	if (current != row) {
-		current = row;
-		ScheduleEditorRebuild();
-	}
+	current = row;
+	/* Always rebuild: with row == -1 (last output removed) the old editor
+	 * would otherwise stay on screen, bound to an output that is gone. */
+	ScheduleEditorRebuild();
 	UpdateButtons();
 }
 
