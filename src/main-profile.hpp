@@ -26,5 +26,6 @@ std::string MainVideoEncoderId(SyncTarget target);
 /* Base resolution the main encoder sees (OBS output resolution, or the
  * recording's rescale size). */
 void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy);
-/* Audio tracks (bitmask) the recording writes; 1 if unknown. */
-uint32_t MainRecordingTracks();
+/* Audio tracks (bitmask) OBS's recording / stream uses with the current
+ * profile, decided the same way as the frontend; 1 if unknown. */
+uint32_t MainAudioTracks(SyncTarget target);

@@ -87,7 +87,12 @@ cmake --build --preset windows-x64
   「sys_dts < stop」で切る（開始は同期）。UI にはプロキシ用途ではオン必須である旨を常時表示。
 - フォーマット変更時は互換性のないエンコーダーをリセット（OBS 設定画面と同じ意図）。WebM は常に
   AV1（NVIDIA > AMD > Intel > SVT-AV1。AOM は遅いので自動選択しない）+ Opus を自動選択。
-- 音声トラックの既定はプロファイルの `RecTracks`（プロキシ/カスタム/WAV/FLAC 追加時）。
+- 音声トラックは既定で「自動」(`audio_tracks_auto`): 開始時のプロファイルから OBS 本体と同じ規則で決める
+  （`MainAudioTracks`。簡易: 録画は RecTracks、品質「配信と同じ」/FLV はトラック 1、配信はトラック 1。
+  詳細: 録画は RecTracks（FLV は FLVTrack、0 なら TrackIndex）、配信は TrackIndex）。手動にすると `audio_tracks`。
+- WAV/FLAC は 1 ファイル 1 トラックしか持てない。複数トラック時の既定はトラックごとの出力に分ける
+  （`SplitPerTrack`、名前に `_Track<n>`）。オプション `audio_split_tracks=false` で全トラックを Matroska 音声
+  (.mka) 1 ファイルに入れる。1 トラックでもフォーマットに .mka を選べる（4GB 制限なし）。
 - AAC CBR の既定は 256kbps（Opus は 192）。上限は 6144bit×ch×rate/1024 を 32kbps 単位に切り下げ
   （48k 2ch=576、44.1k 2ch=512）。CoreAudio は自身が示す候補のみ。VBR 不可のエンコーダーでは自動で CBR。
 - 「録画設定と同じ」音声 = メイン出力の音声エンコーダーをそのまま共用（音声パケットが完全に同一）。

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <bitset>
 #include <functional>
 
 void ReapFinishedSessions();
@@ -261,12 +262,48 @@ static const FormatInfo *resolve_format(const OutputConfig &cfg, const std::stri
 		f = FindFormat(id.find("mp4") != std::string::npos || id.find("mov") != std::string::npos ? "m4a"
 													      : "mka");
 	}
+	if (!cfg.video && FormatSingleAudioTrack(*f)) {
+		const uint32_t tracks = cfg.EffectiveAudioTracks();
+		if ((tracks & (tracks - 1)) != 0) {
+			/* several tracks and one file wanted (per-track files were
+			 * split off before this): WAV/FLAC cannot hold them */
+			obs_log(LOG_INFO, "[sync] %s: %d tracks in one file, using Matroska audio", cfg.name.c_str(),
+				(int)std::bitset<32>(tracks).count());
+			f = FindFormat("mka");
+		}
+	}
 	if (cfg.video && vcodec && !FormatSupportsVideoCodec(*f, vcodec)) {
 		obs_log(LOG_WARNING, "[sync] %s: '%s' cannot hold %s video, using mkv", cfg.name.c_str(), f->id,
 			vcodec);
 		f = FindFormat("mkv");
 	}
 	return f;
+}
+
+/* WAV/FLAC with several audio tracks and per-track files: one output per
+ * track, named <stem><suffix>_Track<n>. Everything else stays one output. */
+std::vector<OutputConfig> SyncSession::SplitPerTrack(const OutputConfig &cfg)
+{
+	std::vector<OutputConfig> out;
+	const FormatInfo *f = FindFormat(cfg.format == "same" ? main_format : cfg.format);
+	const uint32_t tracks = cfg.EffectiveAudioTracks();
+	const bool multi = (tracks & (tracks - 1)) != 0;
+	if (cfg.video || !cfg.audio || cfg.audio_codec == "same" || !cfg.audio_split_tracks || !f ||
+	    !FormatSingleAudioTrack(*f) || !multi) {
+		out.push_back(cfg);
+		return out;
+	}
+	for (int mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+		if (!(tracks & (1u << mix)))
+			continue;
+		OutputConfig one = cfg;
+		one.audio_tracks_auto = false;
+		one.audio_tracks = 1u << mix;
+		one.suffix += "_Track" + std::to_string(mix + 1);
+		one.name += " (Track " + std::to_string(mix + 1) + ")";
+		out.push_back(one);
+	}
+	return out;
 }
 
 bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy)
@@ -387,9 +424,11 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 		obs_data_set_int(as, "bitrate", bitrate);
 	}
 
+	/* Resolved now, so "auto" follows the profile this recording/stream uses. */
+	const uint32_t tracks = cfg.EffectiveAudioTracks();
 	size_t n = 0;
 	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
-		if (!(cfg.audio_tracks & (1u << mix)))
+		if (!(tracks & (1u << mix)))
 			continue;
 		const std::string name = "proxy-generator audio (" + x.label + ") " + std::to_string(mix + 1);
 		obs_encoder_t *a = obs_audio_encoder_create(enc_id, name.c_str(), as, mix, nullptr);
@@ -456,9 +495,11 @@ bool SyncSession::Prepare()
 	}
 
 	for (auto &cfg : configs) {
-		if (!CreateExtra(cfg, cx, cy)) {
-			obs_log(LOG_ERROR, "[sync] failed to create output '%s'", cfg.name.c_str());
-			/* a half-built output is not in `extras`; nothing else to undo */
+		for (const OutputConfig &one : SplitPerTrack(cfg)) {
+			if (!CreateExtra(one, cx, cy)) {
+				obs_log(LOG_ERROR, "[sync] failed to create output '%s'", one.name.c_str());
+				/* a half-built output is not in `extras`; nothing else to undo */
+			}
 		}
 	}
 	if (extras.empty())

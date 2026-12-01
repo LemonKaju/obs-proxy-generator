@@ -365,7 +365,7 @@ void SettingsDialog::BuildEditor()
 	sync->addItem(T("Settings.SyncStream"));
 	sync->setCurrentIndex(c.sync == SyncTarget::Streaming ? 1 : 0);
 	connect(sync, &QComboBox::currentIndexChanged, this, [this](int i) {
-		Cur().sync = i == 1 ? SyncTarget::Streaming : SyncTarget::Recording;
+		Cur().sync = i == 1 ? SyncTarget::Streaming : SyncTarget::Recording; // auto tracks follow it
 		UpdateListItem(current);
 		ScheduleEditorRebuild();
 	});
@@ -402,7 +402,17 @@ void SettingsDialog::BuildEditor()
 		QString p = T("Settings.RecordingFolder");
 		if (!cc.subdir.empty())
 			p += "/" + utf8(cc.subdir);
-		p += "/" + T("Settings.RecordingName") + utf8(cc.suffix) + "." + QString::fromUtf8(fmt->ext);
+		p += "/" + T("Settings.RecordingName") + utf8(cc.suffix);
+		/* WAV/FLAC with several tracks: per-track files or one .mka */
+		const uint32_t tracks = cc.EffectiveAudioTracks();
+		const bool multi = !cc.video && cc.audio && cc.audio_codec != "same" && FormatSingleAudioTrack(*fmt) &&
+				   (tracks & (tracks - 1)) != 0;
+		if (multi && cc.audio_split_tracks)
+			p += "_Track1, _Track2 ... ." + QString::fromUtf8(fmt->ext);
+		else if (multi)
+			p += ".mka";
+		else
+			p += "." + QString::fromUtf8(fmt->ext);
 		preview->setText(p);
 	};
 	update_preview();
@@ -772,12 +782,30 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		}
 	}
 
+	auto *tracks_mode = new QComboBox();
+	tracks_mode->addItem(T(c.sync == SyncTarget::Streaming ? "Settings.TracksAutoStream" : "Settings.TracksAutoRecord"),
+			     true);
+	tracks_mode->addItem(T("Settings.TracksManual"), false);
+	tracks_mode->setCurrentIndex(c.audio_tracks_auto ? 0 : 1);
+	connect(tracks_mode, &QComboBox::currentIndexChanged, this, [this, tracks_mode](int) {
+		OutputConfig &cc = Cur();
+		const bool to_auto = tracks_mode->currentData().toBool();
+		if (!to_auto && cc.audio_tracks_auto)
+			cc.audio_tracks = cc.EffectiveAudioTracks(); // start manual from what auto uses now
+		cc.audio_tracks_auto = to_auto;
+		ScheduleEditorRebuild();
+	});
+	f->addRow(T("Settings.AudioTracks"), tracks_mode);
+
+	/* Auto: show (read-only) what the current profile gives. */
+	const uint32_t shown = c.EffectiveAudioTracks();
 	auto *tracks = new QWidget();
 	auto *th = new QHBoxLayout(tracks);
 	th->setContentsMargins(0, 0, 0, 0);
 	for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
 		auto *cb = new QCheckBox(QString::number(i + 1));
-		cb->setChecked(c.audio_tracks & (1u << i));
+		cb->setChecked(shown & (1u << i));
+		cb->setEnabled(!c.audio_tracks_auto);
 		connect(cb, &QCheckBox::toggled, this, [this, i](bool on) {
 			uint32_t &t = Cur().audio_tracks;
 			t = on ? (t | (1u << i)) : (t & ~(1u << i));
@@ -786,7 +814,28 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		th->addWidget(cb);
 	}
 	th->addStretch();
-	f->addRow(T("Settings.AudioTracks"), tracks);
+	f->addRow(QString(), tracks);
+	if (c.audio_tracks_auto) {
+		auto *note = new QLabel(T("Settings.TracksAutoNote"));
+		note->setWordWrap(true);
+		f->addRow(QString(), note);
+	}
+
+	/* WAV/FLAC can hold only one track. */
+	if (!c.video && FormatSingleAudioTrack(*fmt)) {
+		auto *multi = new QComboBox();
+		multi->addItem(T("Settings.TracksSeparateFiles"), true);
+		multi->addItem(T("Settings.TracksOneFile"), false);
+		multi->setCurrentIndex(c.audio_split_tracks ? 0 : 1);
+		connect(multi, &QComboBox::currentIndexChanged, this, [this, multi](int) {
+			Cur().audio_split_tracks = multi->currentData().toBool();
+			ScheduleEditorRebuild();
+		});
+		f->addRow(T("Settings.TracksMultiple"), multi);
+		auto *note = new QLabel(T(c.audio_split_tracks ? "Settings.TracksSeparateNote" : "Settings.TracksOneFileNote"));
+		note->setWordWrap(true);
+		f->addRow(QString(), note);
+	}
 	return group;
 }
 
@@ -868,7 +917,7 @@ bool SettingsDialog::Validate(QString &message, int &row)
 			message = T("Settings.Error.BothAuto").arg(name);
 			return false;
 		}
-		if (c.audio && c.audio_codec != "same" && !c.audio_tracks) {
+		if (c.audio && c.audio_codec != "same" && !c.audio_tracks_auto && !c.audio_tracks) {
 			message = T("Settings.Error.NoTracks").arg(name);
 			return false;
 		}

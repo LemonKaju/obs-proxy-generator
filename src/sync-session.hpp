@@ -79,6 +79,7 @@ private:
 
 	obs_encoder_t *FindMainVideoEncoder();
 	bool CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy);
+	std::vector<OutputConfig> SplitPerTrack(const OutputConfig &cfg);
 	void AttachAudio(ExtraOutput &x);
 	std::string MakePath(const ExtraOutput &x, const std::string &dir, const std::string &stem);
 	bool CreateGate();

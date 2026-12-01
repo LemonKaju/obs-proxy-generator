@@ -56,6 +56,8 @@ OutputConfig &OutputConfig::operator=(const OutputConfig &o)
 	audio_rate_control = o.audio_rate_control;
 	audio_bitrate = o.audio_bitrate;
 	audio_vbr_quality = o.audio_vbr_quality;
+	audio_tracks_auto = o.audio_tracks_auto;
+	audio_split_tracks = o.audio_split_tracks;
 	audio_tracks = o.audio_tracks;
 	return *this;
 }
@@ -92,6 +94,8 @@ obs_data_t *OutputConfig::ToData() const
 	obs_data_set_string(d, "audio_rate_control", audio_rate_control.c_str());
 	obs_data_set_int(d, "audio_bitrate", audio_bitrate);
 	obs_data_set_int(d, "audio_vbr_quality", audio_vbr_quality);
+	obs_data_set_bool(d, "audio_tracks_auto", audio_tracks_auto);
+	obs_data_set_bool(d, "audio_split_tracks", audio_split_tracks);
 	obs_data_set_int(d, "audio_tracks", audio_tracks);
 	return d;
 }
@@ -144,6 +148,8 @@ OutputConfig OutputConfig::FromData(obs_data_t *d)
 	c.audio_tracks = (uint32_t)num("audio_tracks", def.audio_tracks);
 	if (!c.audio_tracks)
 		c.audio_tracks = 1;
+	c.audio_tracks_auto = flag("audio_tracks_auto", def.audio_tracks_auto);
+	c.audio_split_tracks = flag("audio_split_tracks", def.audio_split_tracks);
 	return c;
 }
 
@@ -172,6 +178,11 @@ void OutputConfig::SetVideoSettings(const char *encoder_id, obs_data_t *settings
 void OutputConfig::ResetVideoSettings(const char *encoder_id)
 {
 	obs_data_erase(video_settings, encoder_id);
+}
+
+uint32_t OutputConfig::EffectiveAudioTracks() const
+{
+	return audio_tracks_auto ? MainAudioTracks(sync) : audio_tracks;
 }
 
 bool OutputConfig::HasVideoSettings(const char *encoder_id) const
@@ -305,7 +316,7 @@ OutputConfig MakePreset(const std::string &id, uint32_t source_long_side)
 		c.audio = true;
 		c.audio_codec = id == "wav" ? "pcm_s16le" : "flac";
 		c.audio_encoder = "auto";
-		c.audio_tracks = MainRecordingTracks();
+		c.audio_tracks = MainAudioTracks(SyncTarget::Recording);
 		c.split = id == "wav"; // WAV cannot exceed 4 GiB
 		c.split_mb = 4095;
 		return c;
@@ -341,7 +352,7 @@ OutputConfig MakePreset(const std::string &id, uint32_t source_long_side)
 	c.audio_encoder = "auto";
 	c.audio_rate_control = "vbr";
 	c.audio_bitrate = 256;
-	c.audio_tracks = MainRecordingTracks(); // follow the recording's tracks
+	c.audio_tracks = MainAudioTracks(SyncTarget::Recording); // starting point if switched to manual
 	c.exact = true;
 	return c;
 }
@@ -478,6 +489,11 @@ bool FormatSupportsVideoCodec(const FormatInfo &f, const char *codec)
 	if (f.audio_only)
 		return false;
 	return f.video_codecs.empty() || in_list(f.video_codecs, codec);
+}
+
+bool FormatSingleAudioTrack(const FormatInfo &f)
+{
+	return strcmp(f.id, "wav") == 0 || strcmp(f.id, "flac") == 0;
 }
 
 bool FormatSupportsAudioCodec(const FormatInfo &f, const char *codec)

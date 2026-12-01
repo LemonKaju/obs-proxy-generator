@@ -156,8 +156,20 @@ def obs_version(obs_root: Path) -> tuple[int, int, int]:
     return tuple((parts + [0, 0, 0])[:3]) if parts else (33, 0, 3)
 
 
+def output_entry(spec: str) -> dict:
+    """"wav" -> preset only; "wav:onefile" -> all tracks in one file (.mka)."""
+    preset, _, opt = spec.partition(":")
+    entry = {"preset": preset, "name": preset}
+    if opt == "onefile":
+        entry["audio_split_tracks"] = False
+    elif opt == "mka":  # single file in Matroska audio, e.g. PCM without the 4 GB limit
+        entry["format"] = "mka"
+        entry["split"] = False
+    return entry
+
+
 def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
-              outputs: list[str], main_split: bool = False) -> None:
+              outputs: list[str], main_split: bool = False, rec_tracks: int = 1) -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
     major, minor, patch = obs_version(obs_root)
@@ -187,9 +199,10 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
                       "FPSType": 0, "FPSCommon": fps},
             "Output": {"Mode": mode},
             "SimpleOutput": {"FilePath": rec, "RecFormat2": fmt, "RecQuality": quality or "Small",
+                             "RecTracks": rec_tracks,
                              "RecEncoder": "x264", "StreamEncoder": "x264"},
             "AdvOut": {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
-                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": 1,
+                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": rec_tracks,
                        # OBS's own automatic splitting (advanced mode); 15 min never triggers in tests
                        "RecSplitFile": "true" if main_split else "false", "RecSplitFileType": "Time",
                        "RecSplitFileTime": 15},
@@ -204,7 +217,7 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
     pc = cfg / "plugin_config" / "obs-proxy-generator" / "config.json"
     pc.parent.mkdir(parents=True, exist_ok=True)
     pc.write_text(json.dumps({"version": 1, "enabled": True,
-                              "outputs": [{"preset": o, "name": o} for o in outputs]}))
+                              "outputs": [output_entry(o) for o in outputs]}))
 
 
 def deploy_plugin(obs_root: Path) -> None:
@@ -297,19 +310,28 @@ AUDIO_ONLY = {"wav": ".wav", "flac": ".flac"}
 SUFFIX = {"proxy": "_Proxy", "540": "_540", "720": "_720", "2k": "_1080_2K"}
 
 
+def audio_paths_for(main: str, preset: str, rec_tracks: int) -> list[tuple[int, str]]:
+    """(audio stream index in the main file, path): WAV/FLAC write one file per
+    track when there are several (<stem>_Track<n>)."""
+    p = Path(main)
+    ext = AUDIO_ONLY[preset]
+    tracks = [i for i in range(6) if rec_tracks & (1 << i)] or [0]
+    if len(tracks) == 1:
+        return [(0, str(p.parent / f"{p.stem}{ext}"))]
+    return [(k, str(p.parent / f"{p.stem}_Track{t + 1}{ext}")) for k, t in enumerate(tracks)]
+
+
 def output_path_for(main: str, preset: str) -> str:
     p = Path(main)
-    if preset in AUDIO_ONLY:
-        return str(p.parent / f"{p.stem}{AUDIO_ONLY[preset]}")
     sub = p.parent / "Proxies" if preset == "proxy" else p.parent
     return str(sub / f"{p.stem}{SUFFIX[preset]}{p.suffix}")
 
 
-def audio_end(path: str) -> float:
-    """End of the first audio track's decoded timeline (last pts + duration).
+def audio_end(path: str, stream: int = 0) -> float:
+    """End of an audio track's decoded timeline (last pts + duration).
     Unlike the DURATION tag this excludes the encoder priming."""
     out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+        ["ffprobe", "-v", "error", "-select_streams", f"a:{stream}", "-show_entries",
          "packet=pts_time,duration_time", "-of", "csv=p=0", path],
         capture_output=True, text=True, check=True,
     ).stdout
@@ -454,6 +476,7 @@ def main() -> int:
                     help="only open the settings dialog (row --ui-row) and save a screenshot")
     ap.add_argument("--ui-row", type=int, default=0)
     ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
+    ap.add_argument("--rec-tracks", type=int, default=1, help="recording audio tracks (bitmask)")
     ap.add_argument("--main-split", action="store_true",
                     help="enable OBS's automatic file splitting (advanced mode)")
     ap.add_argument("--outputs", default="proxy",
@@ -469,7 +492,7 @@ def main() -> int:
 
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
-    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split)
+    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks)
     deploy_plugin(obs_root)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
@@ -531,26 +554,47 @@ def main() -> int:
                 results.append(False)
                 continue
             m = probe(main_path)
-            for preset in outputs:
-                path = output_path_for(main_path, preset)
-                if preset in AUDIO_ONLY:
-                    ok = wait_file_stable_audio(path)
-                    if not ok:
-                        print(f"[{i}] {preset}: missing/unfinished {path}")
+            for spec in outputs:
+                preset, _, opt = spec.partition(":")
+                if preset in AUDIO_ONLY and opt in ("onefile", "mka"):
+                    # all tracks in one Matroska audio file
+                    path = str(Path(main_path).with_suffix(".mka"))
+                    ntracks = max(1, bin(args.rec_tracks & 63).count("1"))
+                    if ntracks == 1 and opt == "onefile":
+                        path = str(Path(main_path).with_suffix(AUDIO_ONLY[preset]))
+                    if not wait_file_stable_audio(path):
+                        print(f"[{i}] {spec}: missing/unfinished {path}")
                         results.append(False)
                         continue
-                    a = probe_audio(path)
-                    m_end = audio_end(main_path)
-                    diff_ms = (a["a_dur"] - m_end) * 1000
-                    # WAV is cut to the exact sample (MKV timestamps are in ms);
-                    # FLAC only at its (larger) frames
-                    tol = 1.5 if preset == "wav" else 60.0
-                    same = abs(diff_ms) < tol
-                    print(f"[{i}] {preset:5s} {dur:5.2f}s main audio end={m_end:.4f} "
-                          f"{preset}={a['a_dur']:.4f} ({a['codec']}, diff {diff_ms:+.2f}ms) -> "
-                          f"{'OK' if same else 'MISMATCH'}", flush=True)
-                    results.append(same)
+                    for stream in range(ntracks):
+                        a_end = audio_end(path, stream)
+                        m_end = audio_end(main_path, stream)
+                        diff_ms = (a_end - m_end) * 1000
+                        same = abs(diff_ms) < (1.5 if preset == "wav" else 60.0)
+                        print(f"[{i}] {spec} track {stream + 1}: main audio end={m_end:.4f} out={a_end:.4f} "
+                              f"(diff {diff_ms:+.2f}ms) -> {'OK' if same else 'MISMATCH'}", flush=True)
+                        results.append(same)
                     continue
+                if preset in AUDIO_ONLY:
+                    for stream, path in audio_paths_for(main_path, preset, args.rec_tracks):
+                        ok = wait_file_stable_audio(path)
+                        if not ok:
+                            print(f"[{i}] {preset}: missing/unfinished {path}")
+                            results.append(False)
+                            continue
+                        a = probe_audio(path)
+                        m_end = audio_end(main_path, stream)
+                        diff_ms = (a["a_dur"] - m_end) * 1000
+                        # WAV is cut to the exact sample (MKV timestamps are in ms);
+                        # FLAC only at its (larger) frames
+                        tol = 1.5 if preset == "wav" else 60.0
+                        same = abs(diff_ms) < tol
+                        print(f"[{i}] {preset:5s} {dur:5.2f}s {Path(path).name[-14:]} main audio end={m_end:.4f} "
+                              f"{preset}={a['a_dur']:.4f} ({a['codec']}, diff {diff_ms:+.2f}ms) -> "
+                              f"{'OK' if same else 'MISMATCH'}", flush=True)
+                        results.append(same)
+                    continue
+                path = output_path_for(main_path, preset)
                 if not wait_file_stable(path):
                     print(f"[{i}] {preset}: missing/unfinished {path}")
                     results.append(False)

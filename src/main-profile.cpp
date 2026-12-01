@@ -58,16 +58,40 @@ std::string MainVideoEncoderId(SyncTarget target)
 	return id;
 }
 
-uint32_t MainRecordingTracks()
+static uint32_t track_bit(int64_t track_number)
+{
+	return track_number >= 1 && track_number <= MAX_AUDIO_MIXES ? 1u << (track_number - 1) : 1u;
+}
+
+/* Mirrors frontend/utility/SimpleOutput.cpp and AdvancedOutput.cpp. */
+uint32_t MainAudioTracks(SyncTarget target)
 {
 	config_t *cfg = obs_frontend_get_profile_config();
 	if (!cfg)
 		return 1;
 	const char *mode = config_get_string(cfg, "Output", "Mode");
 	const bool advanced = mode && astrcmpi(mode, "Advanced") == 0;
-	int64_t tracks = config_get_int(cfg, advanced ? "AdvOut" : "SimpleOutput", "RecTracks");
-	tracks &= (1 << MAX_AUDIO_MIXES) - 1;
-	return tracks ? (uint32_t)tracks : 1u;
+
+	if (!advanced) {
+		if (target == SyncTarget::Streaming)
+			return 1; // simple mode streams track 1
+		const char *quality = config_get_string(cfg, "SimpleOutput", "RecQuality");
+		const char *format = config_get_string(cfg, "SimpleOutput", "RecFormat2");
+		if ((quality && strcmp(quality, "Stream") == 0) || (format && strcmp(format, "flv") == 0))
+			return 1; // recording shares the stream's single track
+		int64_t tracks = config_get_int(cfg, "SimpleOutput", "RecTracks") & ((1 << MAX_AUDIO_MIXES) - 1);
+		return tracks ? (uint32_t)tracks : 1u;
+	}
+
+	if (target == SyncTarget::Streaming)
+		return track_bit(config_get_int(cfg, "AdvOut", "TrackIndex"));
+	const char *format = config_get_string(cfg, "AdvOut", "RecFormat2");
+	if (format && strcmp(format, "flv") == 0)
+		return track_bit(config_get_int(cfg, "AdvOut", "FLVTrack"));
+	int64_t tracks = config_get_int(cfg, "AdvOut", "RecTracks") & ((1 << MAX_AUDIO_MIXES) - 1);
+	if (!tracks) // legacy configurations, as in AdvancedOutput.cpp
+		return track_bit(config_get_int(cfg, "AdvOut", "TrackIndex"));
+	return (uint32_t)tracks;
 }
 
 void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy)

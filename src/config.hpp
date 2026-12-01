@@ -54,7 +54,16 @@ struct OutputConfig {
 	std::string audio_rate_control = "vbr"; // AAC only: vbr / cbr
 	int audio_bitrate = 256;                // kbps (CBR AAC, Opus)
 	int audio_vbr_quality = 127;            // VBR AAC (CoreAudio) 0..127
-	uint32_t audio_tracks = 1;              // bitmask of mixers
+	/* true: use the tracks OBS's recording (or stream, per `sync`) uses
+	 * with the profile active when it starts; false: `audio_tracks`. */
+	bool audio_tracks_auto = true;
+	/* WAV/FLAC hold one audio track: with several tracks write one file per
+	 * track (true, default) or all tracks in one Matroska audio file. */
+	bool audio_split_tracks = true;
+	uint32_t audio_tracks = 1; // bitmask of mixers (manual setting)
+
+	/* The tracks this output records right now. */
+	uint32_t EffectiveAudioTracks() const;
 
 	OutputConfig();
 	OutputConfig(const OutputConfig &o);
@@ -113,6 +122,8 @@ const FormatInfo *FindFormat(const std::string &id);
 /* OBS's RecFormat2 value -> our format id (hybrid_mp4 -> mp4, m3u8 -> mkv, ...). */
 std::string FormatFromObsRecFormat(const char *rec_format);
 bool FormatSupportsVideoCodec(const FormatInfo &f, const char *codec);
+/* Containers that can hold only one audio stream (WAV, FLAC). */
+bool FormatSingleAudioTrack(const FormatInfo &f);
 bool FormatSupportsAudioCodec(const FormatInfo &f, const char *codec);
 const char *DefaultAudioCodecForFormat(const FormatInfo &f);
 
