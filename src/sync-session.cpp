@@ -417,9 +417,34 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 				x->label.c_str(), id.c_str());
 			id = obs_encoder_get_id(main_video_encoder);
 		}
+		/* Settings are stored under the chosen encoder even if a CPU-path
+		 * twin is used below. */
+		const std::string settings_id = id;
+		if (cfg.exact) {
+			const char *main_id = obs_encoder_get_id(main_video_encoder);
+			const bool main_tex = EncoderUsesTexture(main_id);
+			const bool out_tex = EncoderUsesTexture(id.c_str());
+			if (out_tex && !main_tex) {
+				const std::string twin = CpuPathTwin(id);
+				if (!twin.empty()) {
+					obs_log(LOG_INFO, "[sync] %s: recording uses a CPU-path encoder (%s); using %s instead of "
+							  "%s so frames match",
+						x->label.c_str(), main_id, twin.c_str(), id.c_str());
+					id = twin;
+				} else {
+					obs_log(LOG_WARNING, "[sync] %s: %s is GPU-path but the recording's %s is not: "
+							     "pictures may be one frame apart",
+						x->label.c_str(), id.c_str(), main_id);
+				}
+			} else if (!out_tex && main_tex) {
+				obs_log(LOG_WARNING, "[sync] %s: %s is CPU-path but the recording's %s is GPU-path: "
+						     "pictures will be one frame late",
+					x->label.c_str(), id.c_str(), main_id);
+			}
+		}
 		x->format = resolve_format(cfg, main_format, obs_get_encoder_codec(id.c_str()));
 
-		obs_data_t *vs = cfg.GetVideoSettings(id.c_str());
+		obs_data_t *vs = cfg.GetVideoSettings(settings_id.c_str());
 		/* Frame-exact outputs: no B-frames. The tail is matched to the main
 		 * recording by remapping pts, which needs dts == pts (see
 		 * sync-mux-output). Other outputs keep the encoder's B-frames. */

@@ -655,9 +655,50 @@ void ApplyQuality(const char *encoder_id, obs_data_t *settings, int quality)
 	obs_properties_destroy(props);
 }
 
+bool EncoderUsesTexture(const char *encoder_id)
+{
+	return encoder_id && *encoder_id && (obs_get_encoder_caps(encoder_id) & OBS_ENCODER_CAP_PASS_TEXTURE) != 0;
+}
+
+std::string CpuPathTwin(const std::string &id)
+{
+	static const std::pair<const char *, const char *> twins[] = {
+		{"obs_nvenc_h264_tex", "obs_nvenc_h264_soft"}, {"obs_nvenc_hevc_tex", "obs_nvenc_hevc_soft"},
+		{"obs_nvenc_av1_tex", "obs_nvenc_av1_soft"},   {"jim_nvenc", "ffmpeg_nvenc"},
+		{"jim_hevc_nvenc", "ffmpeg_hevc_nvenc"},       {"h264_texture_amf", "h264_fallback_amf"},
+		{"h265_texture_amf", "h265_fallback_amf"},     {"av1_texture_amf", "av1_fallback_amf"},
+		{"obs_qsv11_v2", "obs_qsv11_soft_v2"},         {"obs_qsv11_hevc", "obs_qsv11_hevc_soft"},
+		{"obs_qsv11_av1", "obs_qsv11_av1_soft"},
+	};
+	std::string twin;
+	for (auto &[tex, soft] : twins) {
+		if (id == tex)
+			twin = soft;
+	}
+	if (twin.empty() && id.size() > 4 && id.compare(id.size() - 4, 4, "_tex") == 0)
+		twin = id.substr(0, id.size() - 4) + "_soft";
+	if (twin.empty() || !EncoderRegistered(twin.c_str()) || EncoderUsesTexture(twin.c_str()))
+		return "";
+	return twin;
+}
+
+bool LimitForExact(const char *encoder_id, obs_data_t *settings)
+{
+	const std::string id = encoder_id;
+	/* obs-nvenc: "Force at least 4 b-frames when using the UHQ tune" */
+	if (id.find("nvenc") != std::string::npos && strcmp(obs_data_get_string(settings, "tune"), "uhq") == 0) {
+		obs_data_set_string(settings, "tune", "hq");
+		return true;
+	}
+	return false;
+}
+
 bool DisableBFrames(const char *encoder_id, obs_data_t *settings)
 {
 	std::string id = encoder_id;
+	if (LimitForExact(encoder_id, settings))
+		obs_log(LOG_WARNING, "[sync] %s: NVENC 'uhq' tuning forces B-frames; using 'hq' for frame-exact output",
+			encoder_id);
 	const char *codec = obs_get_encoder_codec(encoder_id);
 	/* "bf" is honored by x264, NVENC, AMF and QSV (as an override). */
 	obs_data_set_int(settings, "bf", 0);

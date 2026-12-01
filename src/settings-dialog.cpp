@@ -36,6 +36,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <set>
 
 #define T(key) QString::fromUtf8(obs_module_text(key))
@@ -553,6 +554,29 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		exact_note->setStyleSheet("color: #e0a040;");
 	f->addRow(exact_note);
 
+	/* GPU-path and CPU-path encoders see frames one frame apart */
+	if (c.exact && !eff_id.empty() && !main_id.empty()) {
+		const bool main_tex = EncoderUsesTexture(main_id.c_str());
+		const bool out_tex = EncoderUsesTexture(eff_id.c_str());
+		QLabel *path_note = nullptr;
+		if (out_tex && !main_tex) {
+			const std::string twin = CpuPathTwin(eff_id);
+			if (!twin.empty()) {
+				path_note = new QLabel(T("Settings.PathSwitchNote").arg(utf8(encoder_display_name(twin))));
+			} else {
+				path_note = new QLabel(T("Settings.PathMismatchWarn"));
+				path_note->setStyleSheet("color: #e0a040;");
+			}
+		} else if (!out_tex && main_tex) {
+			path_note = new QLabel(T("Settings.PathMismatchWarn"));
+			path_note->setStyleSheet("color: #e0a040;");
+		}
+		if (path_note) {
+			path_note->setWordWrap(true);
+			f->addRow(path_note);
+		}
+	}
+
 	/* rescale */
 	auto *rescale = new QCheckBox(T("Settings.Rescale"));
 	rescale->setChecked(c.rescale);
@@ -611,11 +635,18 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		obs_data_t *settings = c.GetVideoSettings(eff_id.c_str());
 		const std::string id_copy = eff_id;
 		std::set<std::string> hidden;
-		if (c.exact)
-			hidden = {"bf", "bframes"};
+		std::map<std::string, std::set<std::string>> disabled;
+		if (c.exact) {
+			/* B-frame count / B-frame reference mode mean nothing without
+			 * B-frames; NVENC's "uhq" tuning would force them back. */
+			hidden = {"bf", "bframes", "bframe_ref_mode"};
+			disabled["tune"] = {"uhq"};
+			LimitForExact(eff_id.c_str(), settings);
+		}
 		auto *view = new EncoderPropertiesView(
 			eff_id.c_str(), settings, hidden,
-			[this, settings, id_copy] { Cur().SetVideoSettings(id_copy.c_str(), settings); }, props_box);
+			[this, settings, id_copy] { Cur().SetVideoSettings(id_copy.c_str(), settings); }, props_box,
+			disabled);
 		obs_data_release(settings);
 		pv->addWidget(view);
 

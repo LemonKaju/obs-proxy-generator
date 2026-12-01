@@ -159,6 +159,17 @@ void ApplyQuality(const char *encoder_id, obs_data_t *settings, int quality);
 /* Disables B-frames (required for frame-exact tail matching). Returns false
  * if the encoder is unknown and B-frames could not be ruled out. */
 bool DisableBFrames(const char *encoder_id, obs_data_t *settings);
+/* GPU (texture) encoders get each frame one frame earlier than CPU (raw)
+ * encoders with the same timestamp, so a frame-exact output must use the
+ * same path as the recording's encoder. */
+bool EncoderUsesTexture(const char *encoder_id);
+/* CPU-path variant of a texture encoder (e.g. obs_nvenc_hevc_tex ->
+ * obs_nvenc_hevc_soft), "" if none is registered. */
+std::string CpuPathTwin(const std::string &encoder_id);
+
+/* Settings that would bring B-frames back even with bf=0 (NVENC's "uhq"
+ * tuning forces 4 B-frames). Returns true if something was changed. */
+bool LimitForExact(const char *encoder_id, obs_data_t *settings);
 enum obs_scale_type ScaleTypeFromString(const std::string &s);
 /* Output size for base (cx, cy) under the rescale settings (even, never upscaled). */
 void ComputeScaledSize(const OutputConfig &c, uint32_t cx, uint32_t cy, uint32_t &out_cx, uint32_t &out_cy);

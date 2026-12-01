@@ -148,6 +148,12 @@ cmake --build --preset windows-x64
 - 2026-12-01: FFmpeg AAC の VBR は見送り（OBS の ffmpeg_aac は bitrate しか受けない。自前実装は FFmpeg の
   構造体レイアウトに依存し、OBS のバージョンごとに壊れうる）。libfdk_aac も OBS 側が CBR 固定。
   libfdk の VBR はユーザー提供 DLL を実行時ロードする方式なら可能（未着手）。
+- 2026-12-01: GPU（テクスチャ）エンコーダーと CPU（raw）エンコーダーでは、同じタイムスタンプのフレームの中身が
+  1 フレームずれる（GPU 側が 1 フレーム先）。完全一致の出力はメインと同じ経路にする: メインが CPU 経路で
+  こちらが GPU 経路なら同メーカーの CPU 経由版（`*_soft` / `*_fallback_amf` 等、`CpuPathTwin`）に自動で置き換え、
+  逆（メイン GPU・こちら CPU）は直せないので UI に警告。「録画設定と同じ」は常に一致。
+- 2026-12-01: obs-nvenc はチューニング "uhq" で B フレームを最低 4 に強制する。完全一致時は "hq" に置き換え、
+  UI では uhq を選べなくし、`bf`/`bframes`/`bframe_ref_mode` は非表示。AMF/QSV は bf=0 を守る（強制なし）。
 - 2026-12-01: 30 系向け（legacy-30）は SDK 30.2.3 でビルドした別 DLL（OBS は自分より新しい SDK のプラグインを
   読み込まない）。30.2.3 にもエンコーダーグループはあり開始同期は共通。パケットコールバック（31.0+）が無いため、
   メイン出力と同じエンコーダーにつないだ観察専用出力（`obs_proxy_generator_observer`）を追加出力より先に開始し、

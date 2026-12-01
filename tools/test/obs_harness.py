@@ -162,6 +162,13 @@ def output_entry(spec: str) -> dict:
     entry = {"preset": preset, "name": preset}
     if opt == "onefile":
         entry["audio_split_tracks"] = False
+    elif opt == "nvenc-soft":
+        entry["video_encoder"] = "obs_nvenc_hevc_soft"
+    elif opt == "x264":
+        entry["video_encoder"] = "obs_x264"
+    elif opt == "nvenc-uhq":  # NVENC HEVC with the UHQ tuning (which forces B-frames in obs-nvenc)
+        entry["video_encoder"] = "obs_nvenc_hevc_tex"
+        entry["video_settings"] = {"obs_nvenc_hevc_tex": {"tune": "uhq", "rate_control": "CQP", "cqp": 30}}
     elif opt == "mka":  # single file in Matroska audio, e.g. PCM without the 4 GB limit
         entry["format"] = "mka"
         entry["split"] = False
@@ -169,7 +176,8 @@ def output_entry(spec: str) -> dict:
 
 
 def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
-              outputs: list[str], main_split: bool = False, rec_tracks: int = 1) -> None:
+              outputs: list[str], main_split: bool = False, rec_tracks: int = 1,
+              main_encoder: str = "obs_x264") -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
     major, minor, patch = obs_version(obs_root)
@@ -204,7 +212,7 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
                              "RecTracks": rec_tracks,
                              "RecEncoder": "x264", "StreamEncoder": "x264"},
             "AdvOut": {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
-                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": rec_tracks,
+                       "RecEncoder": main_encoder, "Encoder": main_encoder, "RecTracks": rec_tracks,
                        # OBS's own automatic splitting (advanced mode); 15 min never triggers in tests
                        "RecSplitFile": "true" if main_split else "false", "RecSplitFileType": "Time",
                        "RecSplitFileTime": 15},
@@ -480,6 +488,8 @@ def main() -> int:
     ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
     ap.add_argument("--build-dir", default="build_x64",
                     help="build folder of the DLL to test (build_x64_obs30 for the OBS 30 build)")
+    ap.add_argument("--main-encoder", default="obs_x264",
+                    help="advanced-mode recording encoder id (e.g. obs_nvenc_hevc_tex)")
     ap.add_argument("--rec-tracks", type=int, default=1, help="recording audio tracks (bitmask)")
     ap.add_argument("--main-split", action="store_true",
                     help="enable OBS's automatic file splitting (advanced mode)")
@@ -496,7 +506,8 @@ def main() -> int:
 
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
-    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks)
+    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks,
+              args.main_encoder)
     deploy_plugin(obs_root, args.build_dir)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"

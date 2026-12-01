@@ -17,11 +17,12 @@
 
 EncoderPropertiesView::EncoderPropertiesView(const char *encoder_id, obs_data_t *settings_,
 					     std::set<std::string> hidden_, std::function<void()> on_changed_,
-					     QWidget *parent)
+					     QWidget *parent, std::map<std::string, std::set<std::string>> disabled_values_)
 	: QWidget(parent),
 	  id(encoder_id),
 	  settings(settings_),
 	  hidden(std::move(hidden_)),
+	  disabled_values(std::move(disabled_values_)),
 	  on_changed(std::move(on_changed_))
 {
 	obs_data_addref(settings);
@@ -197,7 +198,12 @@ void EncoderPropertiesView::AddProperty(obs_property_t *prop, QFormLayout *form)
 		const size_t n = obs_property_list_item_count(prop);
 		for (size_t i = 0; i < n; i++) {
 			combo->addItem(QString::fromUtf8(obs_property_list_item_name(prop, i)));
-			if (obs_property_list_item_disabled(prop, i)) {
+			const char *sv = obs_property_list_format(prop) == OBS_COMBO_FORMAT_STRING
+						 ? obs_property_list_item_string(prop, i)
+						 : nullptr;
+			auto dv = disabled_values.find(name ? name : "");
+			const bool blocked = sv && dv != disabled_values.end() && dv->second.count(sv);
+			if (obs_property_list_item_disabled(prop, i) || blocked) {
 				auto *model = combo->model();
 				model->setData(model->index((int)i, 0), 0, Qt::UserRole - 1);
 			}
