@@ -48,6 +48,7 @@ struct OutputConfig {
 	std::string audio_encoder = "auto"; // "auto" or an encoder id
 	std::string audio_rate_control = "vbr"; // AAC only: vbr / cbr
 	int audio_bitrate = 192;                // kbps (CBR AAC, Opus)
+	int audio_vbr_quality = 127;            // VBR AAC (CoreAudio) 0..127
 	uint32_t audio_tracks = 1;              // bitmask of mixers
 
 	OutputConfig();
@@ -122,8 +123,10 @@ const AudioCodecInfo *FindAudioCodec(const std::string &id);
 /* First registered encoder for the codec, or nullptr. */
 const char *PickAudioEncoder(const AudioCodecInfo &codec, const std::string &preferred);
 bool EncoderRegistered(const char *id);
-/* Whether VBR AAC is available in this OBS (no shipped AAC encoder exposes it yet). */
+/* Whether VBR AAC is available (our CoreAudio VBR encoder could be registered). */
 bool AacVbrAvailable();
+/* VBR AAC is used when the chosen AAC encoder is CoreAudio and VBR is available. */
+bool AacVbrUsable(const std::string &preferred_encoder);
 
 /* Encoder setting helpers */
 void ApplyQuality(const char *encoder_id, obs_data_t *settings, int quality);

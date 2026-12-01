@@ -1,5 +1,6 @@
 #include "sync-session.hpp"
 #include "main-profile.hpp"
+#include "coreaudio-aac.hpp"
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
@@ -366,10 +367,13 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 	}
 
 	obs_data_t *as = obs_data_create();
-	if (!codec->lossless) {
+	if (codec_id == "aac" && cfg.audio_rate_control == "vbr" && AacVbrUsable(cfg.audio_encoder)) {
+		enc_id = COREAUDIO_VBR_ENCODER_ID;
+		obs_data_set_int(as, "vbr_quality", cfg.audio_vbr_quality);
+	} else if (!codec->lossless) {
 		int bitrate = cfg.audio_bitrate;
-		if (codec_id == "aac" && cfg.audio_rate_control == "vbr" && !AacVbrAvailable())
-			bitrate = 320; // highest-quality CBR stand-in until a VBR AAC encoder exists
+		if (codec_id == "aac" && cfg.audio_rate_control == "vbr")
+			bitrate = 320; // highest-quality CBR stand-in when VBR is not possible
 		obs_data_set_int(as, "bitrate", bitrate);
 	}
 
@@ -387,8 +391,9 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 		obs_output_set_audio_encoder(x.output, a, n++);
 		x.audio_encoders.push_back(a);
 	}
-	obs_log(LOG_INFO, "[sync] %s: audio %s (%s) x%zu track(s), bitrate %lld", x.label.c_str(), codec_id.c_str(),
-		enc_id, n, (long long)obs_data_get_int(as, "bitrate"));
+	obs_log(LOG_INFO, "[sync] %s: audio %s (%s) x%zu track(s), bitrate %lld, vbr quality %lld", x.label.c_str(),
+		codec_id.c_str(), enc_id, n, (long long)obs_data_get_int(as, "bitrate"),
+		(long long)obs_data_get_int(as, "vbr_quality"));
 	obs_data_release(as);
 }
 

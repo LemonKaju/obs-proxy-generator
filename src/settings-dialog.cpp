@@ -622,6 +622,7 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 	enc->setCurrentIndex(std::max(0, enc->findData(utf8(c.audio_encoder))));
 	connect(enc, &QComboBox::currentIndexChanged, this, [this, enc](int) {
 		Cur().audio_encoder = enc->currentData().toString().toUtf8().constData();
+		ScheduleEditorRebuild(); // VBR availability depends on the encoder
 	});
 	f->addRow(T("Settings.AudioEncoder"), enc);
 
@@ -648,8 +649,17 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 			f->addRow(T("Settings.RateControl"), rc);
 			if (c.audio_rate_control != "cbr") {
 				bitrate->setVisible(false);
-				if (!AacVbrAvailable()) {
-					auto *note = new QLabel(T("Settings.AacVbrUnavailable"));
+				if (AacVbrUsable(c.audio_encoder)) {
+					auto *q = new QSpinBox();
+					q->setRange(0, 127);
+					q->setValue(c.audio_vbr_quality);
+					q->setToolTip(T("Settings.VbrQualityTip"));
+					connect(q, &QSpinBox::valueChanged, this,
+						[this](int v) { Cur().audio_vbr_quality = v; });
+					f->addRow(T("Settings.VbrQuality"), q);
+				} else {
+					auto *note = new QLabel(T(AacVbrAvailable() ? "Settings.AacVbrNeedsCoreAudio"
+										    : "Settings.AacVbrUnavailable"));
 					note->setStyleSheet("color: #e0a040;");
 					note->setWordWrap(true);
 					f->addRow(note);

@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "coreaudio-aac.hpp"
 
 #include <obs-module.h>
 #include <util/platform.h>
@@ -48,6 +49,7 @@ OutputConfig &OutputConfig::operator=(const OutputConfig &o)
 	audio_encoder = o.audio_encoder;
 	audio_rate_control = o.audio_rate_control;
 	audio_bitrate = o.audio_bitrate;
+	audio_vbr_quality = o.audio_vbr_quality;
 	audio_tracks = o.audio_tracks;
 	return *this;
 }
@@ -82,6 +84,7 @@ obs_data_t *OutputConfig::ToData() const
 	obs_data_set_string(d, "audio_encoder", audio_encoder.c_str());
 	obs_data_set_string(d, "audio_rate_control", audio_rate_control.c_str());
 	obs_data_set_int(d, "audio_bitrate", audio_bitrate);
+	obs_data_set_int(d, "audio_vbr_quality", audio_vbr_quality);
 	obs_data_set_int(d, "audio_tracks", audio_tracks);
 	return d;
 }
@@ -129,6 +132,7 @@ OutputConfig OutputConfig::FromData(obs_data_t *d)
 	c.audio_encoder = str("audio_encoder", def.audio_encoder);
 	c.audio_rate_control = str("audio_rate_control", def.audio_rate_control);
 	c.audio_bitrate = (int)num("audio_bitrate", def.audio_bitrate);
+	c.audio_vbr_quality = (int)num("audio_vbr_quality", def.audio_vbr_quality);
 	c.audio_tracks = (uint32_t)num("audio_tracks", def.audio_tracks);
 	if (!c.audio_tracks)
 		c.audio_tracks = 1;
@@ -462,8 +466,17 @@ const char *PickAudioEncoder(const AudioCodecInfo &codec, const std::string &pre
 bool AacVbrAvailable()
 {
 	/* CoreAudio AAC, libfdk_aac and FFmpeg AAC as shipped with OBS are all
-	 * hard-wired to CBR. A VBR-capable AAC encoder is not implemented yet. */
-	return false;
+	 * hard-wired to CBR; VBR comes from our own CoreAudio encoder. */
+	return EncoderRegistered(COREAUDIO_VBR_ENCODER_ID);
+}
+
+bool AacVbrUsable(const std::string &preferred_encoder)
+{
+	if (!AacVbrAvailable())
+		return false;
+	const AudioCodecInfo *aac = FindAudioCodec("aac");
+	const char *picked = aac ? PickAudioEncoder(*aac, preferred_encoder) : nullptr;
+	return picked && strcmp(picked, "CoreAudio_AAC") == 0;
 }
 
 /* ------------------------------------------------------------------------- */

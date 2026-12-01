@@ -21,6 +21,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include "config.hpp"
+#include "coreaudio-aac.hpp"
 #include "sync-session.hpp"
 
 #include <cstdlib>
@@ -130,6 +131,7 @@ bool obs_module_load(void)
 	RegisterGateEncoder();
 	RegisterAnchorEncoder();
 	RegisterSyncMuxOutput();
+	RegisterCoreAudioVbrEncoder();
 	GlobalConfig() = PluginConfig::Load();
 	obs_frontend_add_tools_menu_item(obs_module_text("ToolsMenu"), [](void *) { OpenSettingsDialog(); },
 					 nullptr);

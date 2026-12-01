@@ -109,8 +109,13 @@ cmake --build --preset windows-x64
 
 ## 判断メモ
 
-- 2026-12-01: AAC の VBR は OBS 同梱エンコーダーが全て CBR 固定のため未実装。VBR 指定時は CBR 320kbps で記録し UI に明示。
-  この PC には CoreAudio AAC が入っている（OBS が登録済み）ので、自前 CoreAudio エンコーダーで VBR 化すれば検証可能。
+- 2026-12-01: AAC の VBR は OBS 同梱エンコーダーが全て CBR 固定のため、自前の CoreAudio エンコーダー
+  (`src/coreaudio-aac.cpp`, id `obs_proxy_recorder_aac_vbr`, INTERNAL) を実装。AAC-LC、VBR 品質 0〜127（既定 127）。
+  音声エンコーダーが「自動選択」/CoreAudio AAC かつ VBR のときに使う。CoreAudio が無い・他エンコーダー指定時は CBR 320kbps。
+  ビルド対象 SDK (31.1) には get_priming_samples が無いので、プライミング (2112) は sync-mux が直接
+  ffmpeg-mux に渡す（渡さないと OBS 32+ で映像尺が 44ms 伸びる）。CoreAudioToolbox は iTunes 同梱のものが開発機にある。
+- 2026-12-01: 設定画面のスクリーンショットは PrintWindow でダイアログ単体を描画する（画面コピーはユーザーの
+  他ウィンドウが写り込むため禁止）。
 - 2026-12-01: プリセットの出現条件は「長い方」で判定（720=1280, 2K=1920, 2.5K=2560, 3K=2880, 5K=5120）。
   720 のバイキュービック/ランチョス切替は追加時の解像度で決める。
 - 2026-12-01: リスケールは拡大しない。「リスケールする」チェック（OBS 同様）を設け、オンのときのみ両方自動を禁止。

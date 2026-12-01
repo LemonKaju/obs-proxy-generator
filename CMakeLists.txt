@@ -39,6 +39,8 @@ target_sources(
   PRIVATE
     src/plugin-main.cpp
     src/config.cpp
+    src/coreaudio-aac.cpp
+    src/coreaudio-aac.hpp
     src/config.hpp
     src/main-profile.cpp
     src/main-profile.hpp

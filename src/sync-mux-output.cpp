@@ -7,6 +7,7 @@
  */
 
 #include "sync-mux-output.hpp"
+#include "coreaudio-aac.hpp"
 
 #include <obs-module.h>
 #include <util/dstr.h>
@@ -231,8 +232,12 @@ static void add_audio_params(os_process_args_t *args, obs_encoder_t *aenc)
 	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_sample_rate(aenc));
 	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_frame_size(aenc));
 	/* obs-ffmpeg-mux of OBS 32+ expects the encoder priming (padding). */
-	if (obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 0))
-		os_process_args_add_argf(args, "%d", get_priming_samples ? (int)get_priming_samples(aenc) : 0);
+	if (obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 0)) {
+		int priming = CoreAudioVbrPriming(aenc);
+		if (priming < 0)
+			priming = get_priming_samples ? (int)get_priming_samples(aenc) : 0;
+		os_process_args_add_argf(args, "%d", priming);
+	}
 	os_process_args_add_argf(args, "%d", (int)audio_output_get_channels(obs_get_audio()));
 }
 

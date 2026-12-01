@@ -378,6 +378,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   public struct RECT { public int L, T, R, B; }
   public static List<IntPtr> Find(uint want) {
     var res = new List<IntPtr>();
@@ -397,13 +398,15 @@ foreach ($h in [W]::Find(%d)) {
   if ($t -like '*Recorder*' -or $t -like 'Settings.*') { $target = $h }
 }
 if (-not $target) { Write-Output 'dialog not found'; exit 1 }
-[W]::SetForegroundWindow($target) | Out-Null
-Start-Sleep -Milliseconds 700
+# Render only the dialog itself (PW_RENDERFULLCONTENT): never copy the screen,
+# which could capture other windows the user has open.
 $r = New-Object W+RECT
 [W]::GetWindowRect($target, [ref]$r) | Out-Null
 $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+$hdc = $g.GetHdc()
+[W]::PrintWindow($target, $hdc, 2) | Out-Null
+$g.ReleaseHdc($hdc)
 $bmp.Save('%s')
 Write-Output "saved $($bmp.Width)x$($bmp.Height)"
 """ % (proc.pid, png.replace("'", "''"))
