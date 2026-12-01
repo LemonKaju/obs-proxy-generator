@@ -20,8 +20,10 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
 
+#include "config.hpp"
 #include "sync-session.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -30,6 +32,8 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 void RegisterNullOutput();
 void RegisterGateEncoder();
+void RegisterAnchorEncoder();
+void OpenSettingsDialog();
 
 /* Accessed on the UI thread only. */
 static std::vector<std::shared_ptr<SyncSession>> sessions;
@@ -55,26 +59,61 @@ static void teardown_all()
 	sessions.clear();
 }
 
+static void start_session(SyncTarget target)
+{
+	ReapFinishedSessions();
+	for (auto &s : sessions) {
+		if (s->Target() == target)
+			s->ForceStopAndWait(2000000000ULL);
+	}
+	ReapFinishedSessions();
+
+	const PluginConfig &cfg = GlobalConfig();
+	if (!cfg.enabled)
+		return;
+	std::vector<OutputConfig> outputs;
+	for (auto &o : cfg.outputs) {
+		if (o.enabled && o.sync == target)
+			outputs.push_back(o);
+	}
+	if (outputs.empty())
+		return;
+
+	auto session = SyncSession::Create(target, outputs);
+	if (session->Prepare())
+		sessions.push_back(session);
+	else
+		session->Teardown();
+}
+
+static void main_stopped(SyncTarget target)
+{
+	for (auto &s : sessions) {
+		if (s->Target() == target)
+			s->OnMainStopped();
+	}
+	ReapFinishedSessions();
+}
+
 static void on_frontend_event(enum obs_frontend_event event, void *)
 {
 	switch (event) {
-	case OBS_FRONTEND_EVENT_RECORDING_STARTING: {
-		ReapFinishedSessions();
-		for (auto &s : sessions)
-			s->ForceStopAndWait(2000000000ULL);
-		ReapFinishedSessions();
-
-		auto session = SyncSession::Create();
-		if (session->Prepare())
-			sessions.push_back(session);
-		else
-			session->Teardown();
+	case OBS_FRONTEND_EVENT_RECORDING_STARTING:
+		start_session(SyncTarget::Recording);
 		break;
-	}
 	case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
-		for (auto &s : sessions)
-			s->OnMainStopped();
-		ReapFinishedSessions();
+		main_stopped(SyncTarget::Recording);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+		start_session(SyncTarget::Streaming);
+		break;
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+		main_stopped(SyncTarget::Streaming);
+		break;
+	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+		/* test hook (tools/test): open the settings dialog on startup */
+		if (getenv("OBS_PROXY_RECORDER_OPEN_SETTINGS"))
+			OpenSettingsDialog();
 		break;
 	case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
 	case OBS_FRONTEND_EVENT_EXIT:
@@ -89,7 +128,11 @@ bool obs_module_load(void)
 {
 	RegisterNullOutput();
 	RegisterGateEncoder();
+	RegisterAnchorEncoder();
 	RegisterSyncMuxOutput();
+	GlobalConfig() = PluginConfig::Load();
+	obs_frontend_add_tools_menu_item(obs_module_text("ToolsMenu"), [](void *) { OpenSettingsDialog(); },
+					 nullptr);
 	obs_frontend_add_event_callback(on_frontend_event, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
 	return true;

@@ -15,10 +15,12 @@
 
 #include <plugin-support.h>
 
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -69,12 +71,31 @@ struct SyncMux {
 	int64_t stop_usec = 0;
 	uint64_t total_bytes = 0;
 
+	/* settings */
+	bool audio_only = false;  // video packets (from the anchor encoder) are not written
+	uint64_t split_bytes = 0; // 0 = never split
+	std::string base_path;    // path without extension, for split parts
+	std::string ext;
+
+	/* file splitting */
+	int part = 1;
+	uint64_t cur_size = 0;
+	bool found_video = false;
+	int64_t video_offset = 0;
+	bool found_audio[MAX_AUDIO_MIXES] = {};
+	int64_t audio_offsets[MAX_AUDIO_MIXES] = {};
+
+	/* samples of track 0 written to the current part, and finished parts */
+	uint64_t samples_written = 0;
+	std::vector<std::pair<std::string, uint64_t>> parts;
+
 	std::shared_ptr<CutPlan> plan;
 	std::deque<encoder_packet> held;
 
 	int64_t first_video_pts = INT64_MIN;
 	int64_t max_video_index = -1;
 	int64_t max_audio_sys_dts = INT64_MIN;
+	double max_audio_frame_usec = 0.0; // duration of that packet
 	int64_t written_video = 0;
 };
 
@@ -232,6 +253,8 @@ static os_process_args_t *build_args(SyncMux *m)
 	bfree(exe);
 
 	os_process_args_add_arg(args, m->path.c_str());
+	if (m->audio_only)
+		venc = nullptr;
 	os_process_args_add_argf(args, "%d", venc ? 1 : 0);
 	os_process_args_add_argf(args, "%d", tracks);
 	if (venc)
@@ -261,16 +284,108 @@ static bool write_raw(SyncMux *m, const ffm_packet_info &info, const uint8_t *da
 	return true;
 }
 
-static bool write_packet(SyncMux *m, const encoder_packet &pkt, int64_t pts, int64_t dts)
+struct AudioPacketInfo {
+	double frame_usec = 0.0;
+	double sample_rate = 0.0;
+	size_t pcm_frame_bytes = 0; // bytes per sample frame for raw PCM, else 0
+};
+
+static AudioPacketInfo audio_packet_info(SyncMux *m, const encoder_packet &pkt)
 {
+	AudioPacketInfo ai;
+	obs_encoder_t *aenc = obs_output_get_audio_encoder(m->output, pkt.track_idx);
+	ai.sample_rate = aenc ? (double)obs_encoder_get_sample_rate(aenc) : 0.0;
+	if (ai.sample_rate <= 0.0)
+		ai.sample_rate = pkt.timebase_den > 0 ? (double)pkt.timebase_den : 48000.0;
+	const char *codec = aenc ? obs_encoder_get_codec(aenc) : "";
+	size_t bps = 0;
+	if (strcmp(codec, "pcm_s16le") == 0)
+		bps = 2;
+	else if (strcmp(codec, "pcm_s24le") == 0)
+		bps = 3;
+	else if (strcmp(codec, "pcm_f32le") == 0)
+		bps = 4;
+	if (bps)
+		ai.pcm_frame_bytes = bps * audio_output_get_channels(obs_get_audio());
+	const double samples = ai.pcm_frame_bytes ? (double)(pkt.size / ai.pcm_frame_bytes)
+						  : (aenc ? (double)obs_encoder_get_frame_size(aenc) : 1024.0);
+	ai.frame_usec = samples * 1000000.0 / ai.sample_rate;
+	return ai;
+}
+
+static bool send_headers(SyncMux *m);
+
+/* Starts the next part of a size-split file (same protocol as OBS's own
+ * file splitting: CHANGE_FILE, headers again, timestamps restart at 0). */
+static bool change_file(SyncMux *m)
+{
+	m->parts.emplace_back(m->path, m->samples_written);
+	m->samples_written = 0;
+	m->part++;
+	m->path = m->base_path + "_part" + std::to_string(m->part) + m->ext;
+	ffm_packet_info info = {};
+	info.type = FFM_PACKET_CHANGE_FILE;
+	info.size = (uint32_t)m->path.size();
+	if (!write_raw(m, info, (const uint8_t *)m->path.data()))
+		return false;
+	if (!send_headers(m))
+		return false;
+	m->cur_size = 0;
+	m->found_video = false;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++)
+		m->found_audio[i] = false;
+	mlog(LOG_INFO, "split: continuing in '%s'", m->path.c_str());
+	return true;
+}
+
+static bool write_packet(SyncMux *m, const encoder_packet &pkt, int64_t pts, int64_t dts, size_t size)
+{
+	const bool video = pkt.type == OBS_ENCODER_VIDEO;
+	if (video && m->audio_only)
+		return true;
+
+	if (m->split_bytes && m->cur_size && m->cur_size + size > m->split_bytes &&
+	    (m->audio_only || (video && pkt.keyframe))) {
+		if (!change_file(m))
+			return false;
+	}
+
+	/* From the second part on, every stream starts at 0 again. */
+	if (m->part > 1) {
+		const size_t t = pkt.track_idx < MAX_AUDIO_MIXES ? pkt.track_idx : 0;
+		if (video && !m->found_video) {
+			m->found_video = true;
+			m->video_offset = pts;
+		} else if (!video && !m->found_audio[t]) {
+			m->found_audio[t] = true;
+			m->audio_offsets[t] = dts;
+		}
+		const int64_t off = video ? m->video_offset : m->audio_offsets[t];
+		pts -= off;
+		dts -= off;
+	}
+
 	ffm_packet_info info = {};
 	info.pts = pts;
 	info.dts = dts;
-	info.size = (uint32_t)pkt.size;
+	info.size = (uint32_t)size;
 	info.index = (uint32_t)pkt.track_idx;
-	info.type = pkt.type == OBS_ENCODER_VIDEO ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
+	info.type = video ? FFM_PACKET_VIDEO : FFM_PACKET_AUDIO;
 	info.keyframe = pkt.keyframe;
-	return write_raw(m, info, pkt.data);
+	if (!write_raw(m, info, pkt.data))
+		return false;
+	m->cur_size += size;
+	if (!video && pkt.track_idx == 0) {
+		const AudioPacketInfo ai = audio_packet_info(m, pkt);
+		m->samples_written += ai.pcm_frame_bytes ? size / ai.pcm_frame_bytes
+							 : (uint64_t)(ai.frame_usec * ai.sample_rate / 1000000.0 + 0.5);
+	}
+	return true;
+}
+
+static bool write_packet(SyncMux *m, const encoder_packet &pkt, int64_t pts, int64_t dts)
+{
+	return write_packet(m, pkt, pts, dts, pkt.size);
 }
 
 static bool send_headers(SyncMux *m)
@@ -279,7 +394,7 @@ static bool send_headers(SyncMux *m)
 	uint8_t *data = nullptr;
 	size_t size = 0;
 
-	if (venc) {
+	if (venc && !m->audio_only) {
 		if (!obs_encoder_get_extra_data(venc, &data, &size))
 			return false;
 		ffm_packet_info info = {};
@@ -315,11 +430,42 @@ static bool write_unchanged(SyncMux *m, const encoder_packet &pkt)
 
 /* Closes the pipe (obs-ffmpeg-mux finalizes the file on EOF). Returns true if
  * the caller should call obs_output_end_data_capture() (outside the lock). */
+/* obs-ffmpeg-mux never sees the encoder's final STREAMINFO (OBS does not
+ * flush encoders), so a .flac file is left with "unknown" length. Fill in the
+ * total sample count (36 bits at byte 18..25 of the file, after "fLaC" and the
+ * STREAMINFO block header). */
+static void patch_flac_length(const std::string &path, uint64_t samples)
+{
+	FILE *f = os_fopen(path.c_str(), "r+b");
+	if (!f)
+		return;
+	uint8_t head[26];
+	if (fread(head, 1, sizeof(head), f) == sizeof(head) && memcmp(head, "fLaC", 4) == 0 && (head[4] & 0x7f) == 0) {
+		uint64_t v = 0;
+		for (int i = 18; i < 26; i++)
+			v = (v << 8) | head[i];
+		v = (v & ~0xFFFFFFFFFull) | (samples & 0xFFFFFFFFFull);
+		for (int i = 25; i >= 18; i--) {
+			head[i] = (uint8_t)(v & 0xff);
+			v >>= 8;
+		}
+		fseek(f, 18, SEEK_SET);
+		fwrite(head + 18, 1, 8, f);
+	}
+	fclose(f);
+}
+
 static bool close_pipe(SyncMux *m)
 {
 	if (!m->active)
 		return false;
 	int ret = os_process_pipe_destroy(m->pipe);
+	m->parts.emplace_back(m->path, m->samples_written);
+	if (astrcmpi(m->ext.c_str(), ".flac") == 0) {
+		for (auto &[part_path, samples] : m->parts)
+			patch_flac_length(part_path, samples);
+	}
+	m->parts.clear();
 	m->pipe = nullptr;
 	m->active = false;
 	m->sent_headers = false;
@@ -346,6 +492,7 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 	int64_t tail_start = INT64_MAX;
 	std::vector<int64_t> tail;
 	int64_t audio_last = INT64_MIN;
+	double audio_end = 0.0; // usec; the main audio ends here
 	bool use_plan = false;
 
 	if (plan_usable && m->plan) {
@@ -356,10 +503,14 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			tail = m->plan->video_tail_pts;
 			tail_start = video_count - (int64_t)tail.size();
 			audio_last = m->plan->audio_last_sys_dts;
+			if (audio_last != INT64_MIN) {
+				double frame = m->plan->audio_frame_usec;
+				audio_end = (double)audio_last + (frame > 0.0 ? frame : 0.0);
+			}
 		}
 	}
 
-	int64_t dropped_v = 0, dropped_a = 0, remapped = 0;
+	int64_t dropped_v = 0, dropped_a = 0, truncated_a = 0, remapped = 0;
 	for (auto &pkt : m->held) {
 		bool ok = true;
 		if (!use_plan) {
@@ -383,13 +534,31 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			} else {
 				ok = write_unchanged(m, pkt);
 			}
-		} else {
-			bool keep = audio_last == INT64_MIN ? pkt.sys_dts_usec < m->stop_usec
-							    : pkt.sys_dts_usec <= audio_last;
-			if (keep)
+		} else if (audio_last == INT64_MIN) {
+			if (pkt.sys_dts_usec < m->stop_usec)
 				ok = write_unchanged(m, pkt);
 			else
 				dropped_a++;
+		} else {
+			/* Keep what the main recording's audio covers: a packet is kept
+			 * if most of it lies before the main audio's end; raw PCM is
+			 * cut to the exact sample. */
+			const AudioPacketInfo ai = audio_packet_info(m, pkt);
+			const double start = (double)pkt.sys_dts_usec;
+			const double dur = ai.frame_usec;
+			if (ai.pcm_frame_bytes && start < audio_end && start + dur > audio_end + 0.5) {
+				const double keep_samples = (audio_end - start) * ai.sample_rate / 1000000.0;
+				size_t bytes = (size_t)(keep_samples + 0.5) * ai.pcm_frame_bytes;
+				if (bytes > pkt.size)
+					bytes = pkt.size;
+				if (bytes)
+					ok = write_packet(m, pkt, pkt.pts, pkt.dts, bytes);
+				truncated_a++;
+			} else if (start + (ai.pcm_frame_bytes ? dur : dur / 2.0) <= audio_end + 0.5) {
+				ok = write_unchanged(m, pkt);
+			} else {
+				dropped_a++;
+			}
 		}
 		if (!ok) {
 			mlog(LOG_WARNING, "pipe write failed during finalize");
@@ -398,10 +567,12 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 	}
 	release_held(m);
 
-	mlog(LOG_INFO, "finalize: %s, video target=%lld written=%lld (remapped %lld, dropped %lld), audio dropped %lld",
+	mlog(LOG_INFO,
+	     "finalize: %s, video target=%lld written=%lld (remapped %lld, dropped %lld), audio dropped %lld "
+	     "truncated %lld",
 	     use_plan ? "matched to main recording" : "FALLBACK (main cut unknown)",
 	     (long long)(use_plan ? video_count : -1), (long long)m->written_video, (long long)remapped,
-	     (long long)dropped_v, (long long)dropped_a);
+	     (long long)dropped_v, (long long)dropped_a, (long long)truncated_a);
 	return close_pipe(m);
 }
 
@@ -415,12 +586,8 @@ static bool ready_to_finalize(SyncMux *m)
 	bool has_audio = obs_output_get_audio_encoder(m->output, 0) != nullptr;
 	bool video_ok = m->max_video_index >= m->plan->video_count - 1;
 	bool audio_ok = !has_audio || m->plan->audio_last_sys_dts == INT64_MIN ||
-			m->max_audio_sys_dts >= m->plan->audio_last_sys_dts;
-	static int debug_budget = 20;
-	if (!(video_ok && audio_ok) && debug_budget-- > 0)
-		mlog(LOG_INFO, "waiting: video %lld/%lld audio %lld/%lld", (long long)m->max_video_index,
-		     (long long)m->plan->video_count - 1, (long long)m->max_audio_sys_dts,
-		     (long long)m->plan->audio_last_sys_dts);
+			(double)m->max_audio_sys_dts + m->max_audio_frame_usec >=
+				(double)m->plan->audio_last_sys_dts + m->plan->audio_frame_usec;
 	return video_ok && audio_ok;
 }
 
@@ -479,6 +646,8 @@ static bool mux_start(void *data)
 
 	obs_data_t *settings = obs_output_get_settings(m->output);
 	std::string path = obs_data_get_string(settings, "path");
+	const bool audio_only = obs_data_get_bool(settings, "audio_only");
+	const uint64_t split_bytes = (uint64_t)obs_data_get_int(settings, "split_bytes");
 	obs_data_release(settings);
 
 	FILE *test = os_fopen(path.c_str(), "wb");
@@ -491,6 +660,23 @@ static bool mux_start(void *data)
 
 	std::lock_guard<std::mutex> lock(m->mutex);
 	m->path = path;
+	m->audio_only = audio_only;
+	m->split_bytes = split_bytes;
+	{
+		size_t dot = path.find_last_of('.');
+		size_t slash = path.find_last_of("/\\");
+		if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+			m->base_path = path.substr(0, dot);
+			m->ext = path.substr(dot);
+		} else {
+			m->base_path = path;
+			m->ext.clear();
+		}
+	}
+	m->part = 1;
+	m->cur_size = 0;
+	m->samples_written = 0;
+	m->parts.clear();
 	os_process_args_t *args = build_args(m);
 	m->pipe = os_process_pipe_create2(args, "w");
 	os_process_args_destroy(args);
@@ -508,6 +694,7 @@ static bool mux_start(void *data)
 	m->first_video_pts = INT64_MIN;
 	m->max_video_index = -1;
 	m->max_audio_sys_dts = INT64_MIN;
+	m->max_audio_frame_usec = 0.0;
 	m->written_video = 0;
 	release_held(m);
 
@@ -569,6 +756,14 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 						m->max_video_index = idx;
 				} else if (pkt->track_idx == 0 && pkt->sys_dts_usec > m->max_audio_sys_dts) {
 					m->max_audio_sys_dts = pkt->sys_dts_usec;
+					m->max_audio_frame_usec = audio_packet_info(m, *pkt).frame_usec;
+				}
+
+				if (pkt->type == OBS_ENCODER_VIDEO && m->audio_only) {
+					/* anchor frames only drive the frame count */
+					if (m->stopping && ready_to_finalize(m))
+						end = finalize_locked(m, true);
+					goto done;
 				}
 
 				encoder_packet ref;
@@ -595,6 +790,7 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 				}
 			}
 		}
+	done:;
 	}
 	if (fail)
 		obs_output_signal_stop(m->output, OBS_OUTPUT_ERROR);

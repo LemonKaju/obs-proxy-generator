@@ -36,7 +36,19 @@ endif()
 
 target_sources(
   ${CMAKE_PROJECT_NAME}
-  PRIVATE src/plugin-main.cpp src/sync-session.cpp src/sync-session.hpp src/sync-mux-output.cpp src/sync-mux-output.hpp
+  PRIVATE
+    src/plugin-main.cpp
+    src/config.cpp
+    src/config.hpp
+    src/main-profile.cpp
+    src/main-profile.hpp
+    src/properties-view.cpp
+    src/properties-view.hpp
+    src/settings-dialog.cpp
+    src/sync-session.cpp
+    src/sync-session.hpp
+    src/sync-mux-output.cpp
+    src/sync-mux-output.hpp
 )
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_17)
 

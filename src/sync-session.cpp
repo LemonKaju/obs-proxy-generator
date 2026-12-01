@@ -1,4 +1,5 @@
 #include "sync-session.hpp"
+#include "main-profile.hpp"
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
@@ -106,6 +107,57 @@ void RegisterGateEncoder()
 	obs_register_encoder(&info);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Anchor encoder: the "video" of an audio-only output. It joins the encoder  */
+/* group so that the output's audio encoders are paired with a video encoder  */
+/* that starts on the main recording's first frame (libobs then trims audio   */
+/* to that exact sample). It emits a 1-byte packet per frame so that output   */
+/* interleaving and the sync muxer's frame counting work; the sync muxer      */
+/* never writes them.                                                         */
+
+static const char *ANCHOR_ENCODER_ID = "obs_proxy_recorder_anchor";
+static uint8_t anchor_byte = 0;
+
+static const char *anchor_name(void *)
+{
+	return "Proxy Recorder Audio Anchor";
+}
+
+static bool anchor_encode(void *, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
+{
+	packet->data = &anchor_byte;
+	packet->size = 1;
+	packet->pts = frame->pts;
+	packet->dts = frame->pts;
+	packet->keyframe = true;
+	packet->type = OBS_ENCODER_VIDEO;
+	*received_packet = true;
+	return true;
+}
+
+static bool anchor_extra_data(void *, uint8_t **data, size_t *size)
+{
+	*data = &anchor_byte;
+	*size = 0;
+	return true;
+}
+
+void RegisterAnchorEncoder()
+{
+	struct obs_encoder_info info = {};
+	info.id = ANCHOR_ENCODER_ID;
+	info.type = OBS_ENCODER_VIDEO;
+	info.codec = "h264";
+	info.get_name = anchor_name;
+	info.create = gate_create;
+	info.destroy = gate_destroy;
+	info.encode = anchor_encode;
+	info.get_extra_data = anchor_extra_data;
+	info.get_video_info = gate_video_info;
+	info.caps = OBS_ENCODER_CAP_INTERNAL;
+	obs_register_encoder(&info);
+}
+
 void RegisterNullOutput()
 {
 	struct obs_output_info info = {};
@@ -142,19 +194,6 @@ static uint64_t frame_interval_ns()
 	return util_mul_div64(1000000000ULL, ovi.fps_den, ovi.fps_num);
 }
 
-static const char *pick_aac_encoder()
-{
-	static const char *candidates[] = {"CoreAudio_AAC", "libfdk_aac", "ffmpeg_aac"};
-	for (const char *want : candidates) {
-		const char *id = nullptr;
-		for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
-			if (strcmp(id, want) == 0)
-				return want;
-		}
-	}
-	return "ffmpeg_aac";
-}
-
 static void split_path(const std::string &path, std::string &dir, std::string &stem, std::string &ext)
 {
 	size_t slash = path.find_last_of("/\\");
@@ -167,9 +206,12 @@ static void split_path(const std::string &path, std::string &dir, std::string &s
 
 /* ------------------------------------------------------------------------- */
 
-std::shared_ptr<SyncSession> SyncSession::Create()
+std::shared_ptr<SyncSession> SyncSession::Create(SyncTarget target, const std::vector<OutputConfig> &outputs)
 {
-	return std::shared_ptr<SyncSession>(new SyncSession());
+	auto s = std::shared_ptr<SyncSession>(new SyncSession());
+	s->target = target;
+	s->configs = outputs;
+	return s;
 }
 
 SyncSession::~SyncSession()
@@ -179,34 +221,20 @@ SyncSession::~SyncSession()
 
 obs_encoder_t *SyncSession::FindMainVideoEncoder()
 {
-	/* The frontend assigns the encoder to the recording output only inside
-	 * StartRecording(), i.e. after RECORDING_STARTING. Resolve it the same
-	 * way the frontend will, by its well-known name. */
-	config_t *cfg = obs_frontend_get_profile_config();
-	const char *mode = cfg ? config_get_string(cfg, "Output", "Mode") : nullptr;
-	const char *name = nullptr;
-
-	if (mode && astrcmpi(mode, "Advanced") == 0) {
-		const char *rec_type = config_get_string(cfg, "AdvOut", "RecType");
-		if (rec_type && astrcmpi(rec_type, "FFmpeg") == 0) {
-			obs_log(LOG_WARNING, "[sync] custom FFmpeg recording is not supported");
-			return nullptr;
-		}
-		const char *rec_enc = config_get_string(cfg, "AdvOut", "RecEncoder");
-		name = (rec_enc && astrcmpi(rec_enc, "none") == 0) ? "advanced_video_stream"
-								    : "advanced_video_recording";
-	} else {
-		const char *quality = cfg ? config_get_string(cfg, "SimpleOutput", "RecQuality") : nullptr;
-		if (quality && strcmp(quality, "Lossless") == 0) {
-			obs_log(LOG_WARNING, "[sync] simple-mode lossless recording is not supported");
-			return nullptr;
-		}
-		name = (quality && strcmp(quality, "Stream") == 0) ? "simple_video_stream" : "simple_video_recording";
+	/* The frontend assigns the encoder to the output only inside
+	 * StartRecording()/StartStreaming(), i.e. after the STARTING event.
+	 * Resolve it the same way the frontend will, by its well-known name. */
+	MainProfileInfo info = GetMainProfileInfo(target);
+	if (!info.supported) {
+		obs_log(LOG_WARNING, "[sync] custom FFmpeg / lossless recording is not supported");
+		return nullptr;
 	}
+	main_format = info.format;
 
-	obs_encoder_t *enc = obs_get_encoder_by_name(name);
+	obs_encoder_t *enc = obs_get_encoder_by_name(info.encoder_name.c_str());
 	if (!enc) {
-		obs_log(LOG_WARNING, "[sync] encoder '%s' not found, falling back to output's encoder", name);
+		obs_log(LOG_WARNING, "[sync] encoder '%s' not found, falling back to output's encoder",
+			info.encoder_name.c_str());
 		enc = obs_encoder_get_ref(obs_output_get_video_encoder(main_output));
 	}
 	if (enc)
@@ -215,70 +243,187 @@ obs_encoder_t *SyncSession::FindMainVideoEncoder()
 	return enc;
 }
 
-bool SyncSession::CreateProxy(uint32_t base_cx, uint32_t base_cy)
+static const FormatInfo *resolve_format(const OutputConfig &cfg, const std::string &main_format, const char *vcodec)
+{
+	const FormatInfo *f = FindFormat(cfg.format == "same" ? main_format : cfg.format);
+	if (!f)
+		f = FindFormat("mkv");
+	if (cfg.video && f->audio_only) {
+		obs_log(LOG_WARNING, "[sync] %s: '%s' cannot hold video, using mkv", cfg.name.c_str(), f->id);
+		f = FindFormat("mkv");
+	} else if (!cfg.video && !f->audio_only) {
+		/* audio-only output with a video container: use the audio flavor */
+		const std::string id = f->id;
+		f = FindFormat(id.find("mp4") != std::string::npos || id.find("mov") != std::string::npos ? "m4a"
+													      : "mka");
+	}
+	if (cfg.video && vcodec && !FormatSupportsVideoCodec(*f, vcodec)) {
+		obs_log(LOG_WARNING, "[sync] %s: '%s' cannot hold %s video, using mkv", cfg.name.c_str(), f->id,
+			vcodec);
+		f = FindFormat("mkv");
+	}
+	return f;
+}
+
+bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy)
 {
 	auto x = std::make_unique<ExtraOutput>();
-	x->label = "Proxy";
-	x->suffix = "_Proxy";
-	x->subdir = "Proxies";
+	x->label = cfg.name.empty() ? cfg.preset : cfg.name;
+	x->cfg = cfg;
 	x->stop_ns = &stop_called_ns;
+	const std::string enc_name = "proxy-recorder video (" + x->label + ")";
 
-	/* Long side 640px, short side derived from the aspect ratio. */
-	const uint32_t long_side = 640;
-	uint32_t cx = base_cx, cy = base_cy;
-	if (base_cx >= base_cy && base_cx > long_side) {
-		cx = long_side;
-		cy = (uint32_t)((uint64_t)base_cy * long_side / base_cx);
-	} else if (base_cy > base_cx && base_cy > long_side) {
-		cy = long_side;
-		cx = (uint32_t)((uint64_t)base_cx * long_side / base_cy);
-	}
-	cx &= ~1u;
-	cy &= ~1u;
+	if (cfg.video) {
+		std::string id = cfg.video_encoder == "same" ? obs_encoder_get_id(main_video_encoder) : cfg.video_encoder;
+		if (!EncoderRegistered(id.c_str())) {
+			obs_log(LOG_WARNING, "[sync] %s: encoder '%s' unavailable, using the recording's encoder",
+				x->label.c_str(), id.c_str());
+			id = obs_encoder_get_id(main_video_encoder);
+		}
+		x->format = resolve_format(cfg, main_format, obs_get_encoder_codec(id.c_str()));
 
-	obs_data_t *vs = obs_data_create();
-	obs_data_set_string(vs, "rate_control", "CRF");
-	obs_data_set_int(vs, "crf", 30);
-	/* No B-frames: the muxer cuts at the first packet whose DTS passes the
-	 * stop time, so with B-frames the kept set of frames can have a hole at
-	 * the tail and the duration grows by a frame or two. */
-	obs_data_set_string(vs, "x264opts", "bframes=0");
-	x->video_encoder = obs_video_encoder_create("obs_x264", "proxy-recorder video (Proxy)", vs, nullptr);
-	obs_data_release(vs);
-	if (!x->video_encoder)
-		return false;
-	if (cx != base_cx || cy != base_cy) {
-		obs_encoder_set_scaled_size(x->video_encoder, cx, cy);
-		obs_encoder_set_gpu_scale_type(x->video_encoder, OBS_SCALE_BICUBIC);
+		obs_data_t *vs = cfg.GetVideoSettings(id.c_str());
+		/* No B-frames: the tail is matched to the main recording by
+		 * remapping pts, which needs dts == pts (see sync-mux-output). */
+		if (!DisableBFrames(id.c_str(), vs))
+			obs_log(LOG_WARNING, "[sync] %s: unknown encoder '%s', B-frames may break frame matching",
+				x->label.c_str(), id.c_str());
+		x->video_encoder = obs_video_encoder_create(id.c_str(), enc_name.c_str(), vs, nullptr);
+		obs_data_release(vs);
+		if (!x->video_encoder)
+			return false;
+
+		uint32_t cx, cy;
+		ComputeScaledSize(cfg, base_cx, base_cy, cx, cy);
+		if (cx != base_cx || cy != base_cy) {
+			obs_encoder_set_scaled_size(x->video_encoder, cx, cy);
+			obs_encoder_set_gpu_scale_type(x->video_encoder, ScaleTypeFromString(cfg.scale_filter));
+		}
+		obs_log(LOG_INFO, "[sync] %s: %ux%u -> %ux%u (%s), %s quality %d, %s", x->label.c_str(), base_cx,
+			base_cy, cx, cy, cfg.scale_filter.c_str(), id.c_str(), cfg.quality, x->format->id);
+	} else {
+		x->format = resolve_format(cfg, main_format, nullptr);
+		x->video_encoder = obs_video_encoder_create(ANCHOR_ENCODER_ID, enc_name.c_str(), nullptr, nullptr);
+		if (!x->video_encoder)
+			return false;
+		obs_encoder_set_scaled_size(x->video_encoder, 64, 36);
+		obs_encoder_set_gpu_scale_type(x->video_encoder, OBS_SCALE_BILINEAR);
+		obs_log(LOG_INFO, "[sync] %s: audio only, %s", x->label.c_str(), x->format->id);
 	}
 	obs_encoder_set_video(x->video_encoder, obs_get_video());
 
-	const char *aac = pick_aac_encoder();
-	obs_data_t *as = obs_data_create();
-	obs_data_set_int(as, "bitrate", 192);
-	x->audio_encoder = obs_audio_encoder_create(aac, "proxy-recorder audio (Proxy)", as, 0, nullptr);
-	obs_data_release(as);
-	if (!x->audio_encoder)
-		return false;
-	obs_encoder_set_audio(x->audio_encoder, obs_get_audio());
-
-	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, "proxy-recorder output (Proxy)", nullptr, nullptr);
+	obs_data_t *os = obs_data_create();
+	obs_data_set_string(os, "muxer_settings", x->format->muxer_settings);
+	obs_data_set_bool(os, "audio_only", !cfg.video);
+	obs_data_set_int(os, "split_bytes", cfg.split && cfg.split_mb > 0 ? cfg.split_mb * 1024 * 1024 : 0);
+	const std::string out_name = "proxy-recorder output (" + x->label + ")";
+	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, out_name.c_str(), os, nullptr);
+	obs_data_release(os);
 	if (!x->output)
 		return false;
 	obs_output_set_video_encoder(x->output, x->video_encoder);
-	obs_output_set_audio_encoder(x->output, x->audio_encoder, 0);
 	SyncMuxSetPlan(x->output, plan);
 
-	obs_log(LOG_INFO, "[sync] proxy: %ux%u -> %ux%u, x264 CRF30 no-B, %s", base_cx, base_cy, cx, cy, aac);
 	extras.push_back(std::move(x));
 	return true;
 }
 
+/* Audio encoders are attached just before our output starts (the main
+ * output's encoders, which we may share, are only known by then). */
+void SyncSession::AttachAudio(ExtraOutput &x)
+{
+	const OutputConfig &cfg = x.cfg;
+	if (!cfg.audio)
+		return;
+
+	if (cfg.audio_codec == "same") {
+		obs_encoder_t *main_a = obs_output_get_audio_encoder(main_output, 0);
+		if (main_a && FormatSupportsAudioCodec(*x.format, obs_encoder_get_codec(main_a))) {
+			/* Share the recording's own encoders: identical audio packets. */
+			size_t n = 0;
+			for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+				obs_encoder_t *a = obs_output_get_audio_encoder(main_output, i);
+				if (!a)
+					break;
+				obs_output_set_audio_encoder(x.output, a, n++);
+			}
+			obs_log(LOG_INFO, "[sync] %s: sharing %zu audio encoder(s) of the main output", x.label.c_str(),
+				n);
+			return;
+		}
+		obs_log(LOG_WARNING, "[sync] %s: recording's audio codec does not fit %s, using %s", x.label.c_str(),
+			x.format->id, DefaultAudioCodecForFormat(*x.format));
+	}
+
+	std::string codec_id = cfg.audio_codec;
+	if (codec_id == "same" || !FindAudioCodec(codec_id) || !FormatSupportsAudioCodec(*x.format, codec_id.c_str()))
+		codec_id = DefaultAudioCodecForFormat(*x.format);
+	const AudioCodecInfo *codec = FindAudioCodec(codec_id);
+	const char *enc_id = codec ? PickAudioEncoder(*codec, cfg.audio_encoder) : nullptr;
+	if (!enc_id) {
+		obs_log(LOG_ERROR, "[sync] %s: no encoder available for %s audio", x.label.c_str(), codec_id.c_str());
+		return;
+	}
+
+	obs_data_t *as = obs_data_create();
+	if (!codec->lossless) {
+		int bitrate = cfg.audio_bitrate;
+		if (codec_id == "aac" && cfg.audio_rate_control == "vbr" && !AacVbrAvailable())
+			bitrate = 320; // highest-quality CBR stand-in until a VBR AAC encoder exists
+		obs_data_set_int(as, "bitrate", bitrate);
+	}
+
+	size_t n = 0;
+	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+		if (!(cfg.audio_tracks & (1u << mix)))
+			continue;
+		const std::string name = "proxy-recorder audio (" + x.label + ") " + std::to_string(mix + 1);
+		obs_encoder_t *a = obs_audio_encoder_create(enc_id, name.c_str(), as, mix, nullptr);
+		if (!a) {
+			obs_log(LOG_ERROR, "[sync] %s: failed to create %s", x.label.c_str(), enc_id);
+			continue;
+		}
+		obs_encoder_set_audio(a, obs_get_audio());
+		obs_output_set_audio_encoder(x.output, a, n++);
+		x.audio_encoders.push_back(a);
+	}
+	obs_log(LOG_INFO, "[sync] %s: audio %s (%s) x%zu track(s), bitrate %lld", x.label.c_str(), codec_id.c_str(),
+		enc_id, n, (long long)obs_data_get_int(as, "bitrate"));
+	obs_data_release(as);
+}
+
+std::string SyncSession::MakePath(const ExtraOutput &x, const std::string &dir, const std::string &stem)
+{
+	std::string sub = dir;
+	if (!x.cfg.subdir.empty())
+		sub += "/" + x.cfg.subdir;
+	os_mkdirs(sub.c_str());
+
+	const std::string base = sub + "/" + stem + x.cfg.suffix;
+	const std::string ext = std::string(".") + x.format->ext;
+	auto taken = [&](const std::string &p) {
+		if (os_file_exists(p.c_str()))
+			return true;
+		for (auto &o : extras) {
+			if (o.get() != &x && o->path == p)
+				return true;
+		}
+		return false;
+	};
+	/* Never overwrite the recording itself, another output's file, or an
+	 * earlier recording's file. */
+	std::string path = base + ext;
+	for (int n = 2; taken(path); n++)
+		path = base + " (" + std::to_string(n) + ")" + ext;
+	return path;
+}
+
 bool SyncSession::Prepare()
 {
-	main_output = obs_frontend_get_recording_output();
+	main_output = target == SyncTarget::Streaming ? obs_frontend_get_streaming_output()
+						      : obs_frontend_get_recording_output();
 	if (!main_output) {
-		obs_log(LOG_WARNING, "[sync] no recording output");
+		obs_log(LOG_WARNING, "[sync] no %s output", target == SyncTarget::Streaming ? "streaming" : "recording");
 		return false;
 	}
 
@@ -295,10 +440,14 @@ bool SyncSession::Prepare()
 		cy = ovi.output_height;
 	}
 
-	if (!CreateProxy(cx, cy)) {
-		obs_log(LOG_ERROR, "[sync] failed to create proxy output");
-		return false;
+	for (auto &cfg : configs) {
+		if (!CreateExtra(cfg, cx, cy)) {
+			obs_log(LOG_ERROR, "[sync] failed to create output '%s'", cfg.name.c_str());
+			/* a half-built output is not in `extras`; nothing else to undo */
+		}
 	}
+	if (extras.empty())
+		return false;
 
 	/* Encoder group: every encoder in it starts on the very same frame. */
 	if (obs_encoder_active(main_video_encoder)) {
@@ -399,8 +548,10 @@ void SyncSession::StartGate()
 
 void SyncSession::StartExtras()
 {
-	if (!obs_output_active(main_output)) {
-		obs_log(LOG_WARNING, "[sync] main recording did not start; extra outputs not started");
+	/* A stream output only becomes active once connected; its encoders (and
+	 * thus the group) wait for that, so do not require it here. */
+	if (target == SyncTarget::Recording && !obs_output_active(main_output)) {
+		obs_log(LOG_WARNING, "[sync] main output did not start; extra outputs not started");
 		if (group) {
 			obs_encoder_group_destroy(group);
 			group = nullptr;
@@ -410,19 +561,36 @@ void SyncSession::StartExtras()
 		return;
 	}
 
-	obs_data_t *ms = obs_output_get_settings(main_output);
-	std::string main_path = obs_data_get_string(ms, "path");
-	obs_data_release(ms);
+	std::string main_path;
+	if (target == SyncTarget::Recording) {
+		obs_data_t *ms = obs_output_get_settings(main_output);
+		main_path = obs_data_get_string(ms, "path");
+		obs_data_release(ms);
+	} else {
+		/* Streaming has no file: name ours like a recording started now. */
+		MainProfileInfo info = GetMainProfileInfo(target);
+		char *name = os_generate_formatted_filename("mkv", !info.no_space, info.filename_format.c_str());
+		if (name && !info.rec_dir.empty())
+			main_path = info.rec_dir + "/" + name;
+		bfree(name);
+	}
 
 	std::string dir, stem, ext;
 	split_path(main_path, dir, stem, ext);
 
+	/* Duration of one main audio packet, to know where the main audio ends. */
+	if (obs_encoder_t *main_a = obs_output_get_audio_encoder(main_output, 0)) {
+		uint32_t rate = obs_encoder_get_sample_rate(main_a);
+		size_t frames = obs_encoder_get_frame_size(main_a);
+		std::lock_guard<std::mutex> lock(plan->mutex);
+		plan->audio_frame_usec = rate ? (double)frames * 1000000.0 / rate : 0.0;
+	}
+
 	for (auto &x : extras) {
 		if (x->is_gate)
 			continue;
-		std::string sub = dir + "/" + x->subdir;
-		os_mkdirs(sub.c_str());
-		x->path = sub + "/" + stem + x->suffix + ext;
+		x->path = MakePath(*x, dir, stem);
+		AttachAudio(*x);
 
 		obs_data_t *s = obs_data_create();
 		obs_data_set_string(s, "path", x->path.c_str());
@@ -433,7 +601,7 @@ void SyncSession::StartExtras()
 		obs_output_add_packet_callback(x->output, OnExtraPacket, x.get());
 
 		if (main_path.empty()) {
-			obs_log(LOG_WARNING, "[sync] main output has no path; %s disabled", x->label.c_str());
+			obs_log(LOG_WARNING, "[sync] no output directory; %s disabled", x->label.c_str());
 			StartNullFallback(*x);
 		} else if (obs_output_start(x->output)) {
 			x->started = true;
@@ -736,9 +904,10 @@ void SyncSession::Teardown()
 			x->null_output = nullptr;
 		}
 		obs_encoder_release(x->video_encoder);
-		obs_encoder_release(x->audio_encoder);
 		x->video_encoder = nullptr;
-		x->audio_encoder = nullptr;
+		for (obs_encoder_t *a : x->audio_encoders)
+			obs_encoder_release(a);
+		x->audio_encoders.clear();
 	}
 	extras.clear();
 

@@ -77,9 +77,26 @@ cmake --build --preset windows-x64
   - メイン側は末尾の B フレームが参照先を失ってデコード不能なことがある（OBS 本来の挙動）。比較は `-count_packets` で。
 - 既知の制限: エンコード遅延でフレームスキップが起きると、メインとスケール済みミックスでスキップが揃う保証はない（未対策）。
 
+## 設定と出力（`src/config.*`, `src/settings-dialog.cpp`, `src/properties-view.*`）
+
+- 設定は `obs_module_config_path("config.json")`。出力ごとに `preset` を持ち、ファイルに無い項目はそのプリセットの値で補う。
+- 映像エンコーダー設定はエンコーダー id ごとに保存。未編集なら「OBS 既定値 + 品質(CRF/CQP/ICQ のどれか)」。
+  B フレームは作成時に必ず無効化（`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）。
+- 「録画設定と同じ」音声 = メイン出力の音声エンコーダーをそのまま共用（音声パケットが完全に同一）。
+- 音声のみの出力は何もしない「アンカー」映像エンコーダー（1 バイト/フレーム）をグループに入れ、
+  libobs の音声ペアリングで開始サンプルを揃える。sync-mux は映像を書かず（has_video=0）、
+  末尾は「メイン音声の終端 = 最後に残したパケットの sys_dts + 1 パケット長」まで。PCM はサンプル単位で切る。
+- FLAC は OBS がエンコーダーを flush しないので STREAMINFO の総サンプル数が 0 のまま → 書き出し後に補完。
+- サイズ分割は ffmpeg-mux の CHANGE_FILE（OBS 本体の分割と同じ手順、2 つ目以降は `_part2` 等）。
+- 配信同期: STREAMING_STARTING/STOPPED。保存名は録画と同じ書式で開始時刻から生成。
+
 ## テスト
 
-- `py -I tools/test/obs_harness.py --variant simple-mkv --runs 10 --codes`
+- `py -I tools/test/obs_harness.py --variant simple-mkv --runs 10 --codes --outputs proxy,720,wav,flac`
+  - `--outputs` はプリセット id の列。WAV はメイン音声の終端（パケットの pts+duration、DURATION タグは
+    priming を含むので不可）と比べ 1.5ms 以内、FLAC はパケットが約 96ms なので 60ms 以内で合格。
+  - `--ui-shot <png> [--ui-row N] [--ui-scroll px]` で設定画面だけ開いてスクリーンショット
+    （環境変数 `OBS_PROXY_RECORDER_OPEN_SETTINGS` / `OBS_PROXY_RECORDER_SCROLL` によるテスト用フック）。
   - `.test/obs33` に OBS をポータブルコピーして使う（ユーザーの OBS 設定に触れない）。obs-websocket は
     ポータブル側の設定でのみ有効化（ポート 4466、ランダムパスワード）。
   - テスト映像はフレーム番号を 16 本の白黒ストライプで描いたもの。先頭/末尾フレームの番号を両ファイルで比較する。
@@ -91,6 +108,13 @@ cmake --build --preset windows-x64
 - コミットは機能単位。`master` には直接コミットしない。
 
 ## 判断メモ
+
+- 2026-12-01: AAC の VBR は OBS 同梱エンコーダーが全て CBR 固定のため未実装。VBR 指定時は CBR 320kbps で記録し UI に明示。
+  この PC には CoreAudio AAC が入っている（OBS が登録済み）ので、自前 CoreAudio エンコーダーで VBR 化すれば検証可能。
+- 2026-12-01: プリセットの出現条件は「長い方」で判定（720=1280, 2K=1920, 2.5K=2560, 3K=2880, 5K=5120）。
+  720 のバイキュービック/ランチョス切替は追加時の解像度で決める。
+- 2026-12-01: リスケールは拡大しない。「リスケールする」チェック（OBS 同様）を設け、オンのときのみ両方自動を禁止。
+- 2026-12-01: 既存ファイルとぶつかる保存名は上書きせず ` (2)` を付ける。WAV 分割の 2 つ目以降は `_part2`。
 
 - 2026-12-01: プラグイン名 `obs-proxy-recorder`、表示名 "Proxy & Sync Recorder for OBS"。website はメールのドメインから仮置き。
 - 2026-12-01: テンプレート (obsproject/obs-plugintemplate) を取り込み、リモート名は `upstream`。

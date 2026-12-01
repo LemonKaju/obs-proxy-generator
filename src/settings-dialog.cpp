@@ -1,0 +1,749 @@
+/*
+ * Tools > Proxy & Sync Recorder: list of extra outputs + editor.
+ */
+
+#include "config.hpp"
+#include "main-profile.hpp"
+#include "properties-view.hpp"
+
+#include <obs-frontend-api.h>
+#include <obs-module.h>
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QTimer>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+#include <cstdlib>
+#include <cstring>
+
+#define T(key) QString::fromUtf8(obs_module_text(key))
+
+static QString utf8(const std::string &s)
+{
+	return QString::fromUtf8(s.c_str());
+}
+
+static std::string encoder_display_name(const std::string &id)
+{
+	const char *n = id.empty() ? nullptr : obs_encoder_get_display_name(id.c_str());
+	return n ? n : id;
+}
+
+class SettingsDialog : public QDialog {
+public:
+	explicit SettingsDialog(QWidget *parent);
+
+private:
+	PluginConfig work;
+	int current = -1;
+
+	QCheckBox *enabled_box = nullptr;
+	QListWidget *list = nullptr;
+	QScrollArea *scroll = nullptr;
+	QPushButton *dup_btn = nullptr, *del_btn = nullptr, *up_btn = nullptr, *down_btn = nullptr;
+	QLabel *error_label = nullptr;
+	bool rebuild_pending = false;
+
+	OutputConfig &Cur() { return work.outputs[(size_t)current]; }
+
+	void FillList();
+	void UpdateListItem(int row);
+	void SelectRow(int row);
+	void ScheduleEditorRebuild();
+	void BuildEditor();
+	QWidget *BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt);
+	QWidget *BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt);
+	void AddPreset(const std::string &id);
+	bool Validate(QString &message, int &row);
+	bool ApplyChanges();
+	void UpdateButtons();
+	void UpdateError();
+};
+
+/* ------------------------------------------------------------------------- */
+
+SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent), work(GlobalConfig())
+{
+	setWindowTitle(T("Settings.Title"));
+	setAttribute(Qt::WA_DeleteOnClose);
+	resize(980, 720);
+
+	auto *root = new QVBoxLayout(this);
+
+	enabled_box = new QCheckBox(T("Settings.Enabled"));
+	enabled_box->setChecked(work.enabled);
+	connect(enabled_box, &QCheckBox::toggled, this, [this](bool on) { work.enabled = on; });
+	root->addWidget(enabled_box);
+
+	auto *split = new QSplitter(Qt::Horizontal);
+	root->addWidget(split, 1);
+
+	/* left: outputs */
+	auto *left = new QWidget();
+	auto *lv = new QVBoxLayout(left);
+	lv->setContentsMargins(0, 0, 0, 0);
+	lv->addWidget(new QLabel(T("Settings.Outputs")));
+	list = new QListWidget();
+	lv->addWidget(list, 1);
+
+	auto *btns = new QHBoxLayout();
+	auto *add_btn = new QToolButton();
+	add_btn->setText(T("Settings.Add"));
+	add_btn->setPopupMode(QToolButton::InstantPopup);
+	add_btn->setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }");
+	auto *add_menu = new QMenu(add_btn);
+	connect(add_menu, &QMenu::aboutToShow, this, [this, add_menu] {
+		add_menu->clear();
+		uint32_t cx = 0, cy = 0;
+		MainVideoSize(SyncTarget::Recording, cx, cy);
+		const uint32_t long_side = cx > cy ? cx : cy;
+		for (auto &p : Presets()) {
+			if (long_side < p.min_source_long_side)
+				continue; // offered only for sources big enough
+			const std::string id = p.id;
+			add_menu->addAction(T(p.text_key), this, [this, id] { AddPreset(id); });
+		}
+	});
+	add_btn->setMenu(add_menu);
+	btns->addWidget(add_btn);
+	dup_btn = new QPushButton(T("Settings.Duplicate"));
+	del_btn = new QPushButton(T("Settings.Remove"));
+	up_btn = new QPushButton(T("Settings.MoveUp"));
+	down_btn = new QPushButton(T("Settings.MoveDown"));
+	btns->addWidget(dup_btn);
+	btns->addWidget(del_btn);
+	btns->addStretch();
+	btns->addWidget(up_btn);
+	btns->addWidget(down_btn);
+	lv->addLayout(btns);
+	split->addWidget(left);
+
+	connect(dup_btn, &QPushButton::clicked, this, [this] {
+		if (current < 0)
+			return;
+		OutputConfig c = Cur();
+		c.name += " " + std::string(obs_module_text("Settings.CopySuffix"));
+		work.outputs.insert(work.outputs.begin() + current + 1, c);
+		FillList();
+		SelectRow(current + 1);
+	});
+	connect(del_btn, &QPushButton::clicked, this, [this] {
+		if (current < 0)
+			return;
+		work.outputs.erase(work.outputs.begin() + current);
+		int row = current < (int)work.outputs.size() ? current : (int)work.outputs.size() - 1;
+		current = -1;
+		FillList();
+		SelectRow(row);
+	});
+	auto move = [this](int delta) {
+		int to = current + delta;
+		if (current < 0 || to < 0 || to >= (int)work.outputs.size())
+			return;
+		std::swap(work.outputs[(size_t)current], work.outputs[(size_t)to]);
+		FillList();
+		SelectRow(to);
+	};
+	connect(up_btn, &QPushButton::clicked, this, [move] { move(-1); });
+	connect(down_btn, &QPushButton::clicked, this, [move] { move(1); });
+
+	connect(list, &QListWidget::currentRowChanged, this, [this](int row) {
+		if (row == current)
+			return;
+		current = row;
+		UpdateButtons();
+		ScheduleEditorRebuild();
+	});
+	connect(list, &QListWidget::itemChanged, this, [this](QListWidgetItem *item) {
+		int row = list->row(item);
+		if (row < 0 || row >= (int)work.outputs.size())
+			return;
+		work.outputs[(size_t)row].enabled = item->checkState() == Qt::Checked;
+	});
+
+	/* right: editor */
+	scroll = new QScrollArea();
+	scroll->setWidgetResizable(true);
+	split->addWidget(scroll);
+	split->setStretchFactor(0, 0);
+	split->setStretchFactor(1, 1);
+	split->setSizes({260, 720});
+
+	error_label = new QLabel();
+	error_label->setStyleSheet("color: #e05050;");
+	error_label->setWordWrap(true);
+	root->addWidget(error_label);
+
+	auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Apply);
+	root->addWidget(box);
+	connect(box, &QDialogButtonBox::accepted, this, [this] {
+		if (ApplyChanges())
+			accept();
+	});
+	connect(box, &QDialogButtonBox::rejected, this, &QDialog::reject);
+	connect(box->button(QDialogButtonBox::Apply), &QPushButton::clicked, this, [this] { ApplyChanges(); });
+
+	FillList();
+	int row = work.outputs.empty() ? -1 : 0;
+	if (const char *env = getenv("OBS_PROXY_RECORDER_OPEN_SETTINGS")) {
+		int r = atoi(env);
+		if (r >= 0 && r < (int)work.outputs.size())
+			row = r;
+	}
+	SelectRow(row);
+}
+
+void SettingsDialog::FillList()
+{
+	QSignalBlocker block(list);
+	list->clear();
+	for (size_t i = 0; i < work.outputs.size(); i++) {
+		auto *item = new QListWidgetItem();
+		item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+		list->addItem(item);
+		UpdateListItem((int)i);
+	}
+}
+
+void SettingsDialog::UpdateListItem(int row)
+{
+	QListWidgetItem *item = list->item(row);
+	if (!item)
+		return;
+	const OutputConfig &c = work.outputs[(size_t)row];
+	QSignalBlocker block(list);
+	QString text = utf8(c.name.empty() ? c.preset : c.name);
+	if (c.sync == SyncTarget::Streaming)
+		text += "  [" + T("Settings.SyncStream") + "]";
+	item->setText(text);
+	item->setCheckState(c.enabled ? Qt::Checked : Qt::Unchecked);
+}
+
+void SettingsDialog::SelectRow(int row)
+{
+	current = -1;
+	list->setCurrentRow(row);
+	if (current != row) {
+		current = row;
+		ScheduleEditorRebuild();
+	}
+	UpdateButtons();
+}
+
+void SettingsDialog::UpdateButtons()
+{
+	const bool has = current >= 0;
+	dup_btn->setEnabled(has);
+	del_btn->setEnabled(has);
+	up_btn->setEnabled(has && current > 0);
+	down_btn->setEnabled(has && current + 1 < (int)work.outputs.size());
+}
+
+void SettingsDialog::AddPreset(const std::string &id)
+{
+	uint32_t cx = 0, cy = 0;
+	MainVideoSize(SyncTarget::Recording, cx, cy);
+	work.outputs.push_back(MakePreset(id, cx > cy ? cx : cy));
+	FillList();
+	SelectRow((int)work.outputs.size() - 1);
+}
+
+void SettingsDialog::ScheduleEditorRebuild()
+{
+	if (rebuild_pending)
+		return;
+	rebuild_pending = true;
+	QPointer<SettingsDialog> self(this);
+	QTimer::singleShot(0, this, [self] {
+		if (!self)
+			return;
+		self->rebuild_pending = false;
+		self->BuildEditor();
+	});
+}
+
+/* ------------------------------------------------------------------------- */
+/* Editor                                                                    */
+
+static QSpinBox *side_spin(int value)
+{
+	auto *sb = new QSpinBox();
+	sb->setRange(0, 16384);
+	sb->setSingleStep(2);
+	sb->setSpecialValueText(T("Settings.Auto"));
+	sb->setSuffix(" px");
+	sb->setValue(value);
+	return sb;
+}
+
+void SettingsDialog::BuildEditor()
+{
+	const int scroll_pos = scroll->verticalScrollBar() ? scroll->verticalScrollBar()->value() : 0;
+	QWidget *old = scroll->takeWidget();
+	delete old;
+	UpdateError();
+
+	if (current < 0 || current >= (int)work.outputs.size()) {
+		auto *l = new QLabel(T("Settings.NoOutput"));
+		l->setAlignment(Qt::AlignCenter);
+		scroll->setWidget(l);
+		return;
+	}
+
+	OutputConfig &c = Cur();
+	const MainProfileInfo main = GetMainProfileInfo(c.sync);
+	const std::string fmt_id = c.format == "same" ? main.format : c.format;
+	const FormatInfo *fmt = FindFormat(fmt_id);
+	if (!fmt)
+		fmt = FindFormat("mkv");
+
+	auto *page = new QWidget();
+	auto *v = new QVBoxLayout(page);
+
+	/* general */
+	auto *general = new QGroupBox(T("Settings.General"));
+	auto *gf = new QFormLayout(general);
+
+	auto *name = new QLineEdit(utf8(c.name));
+	connect(name, &QLineEdit::textEdited, this, [this](const QString &t) {
+		Cur().name = t.toUtf8().constData();
+		UpdateListItem(current);
+	});
+	gf->addRow(T("Settings.Name"), name);
+
+	auto *sync = new QComboBox();
+	sync->addItem(T("Settings.SyncRecord"));
+	sync->addItem(T("Settings.SyncStream"));
+	sync->setCurrentIndex(c.sync == SyncTarget::Streaming ? 1 : 0);
+	connect(sync, &QComboBox::currentIndexChanged, this, [this](int i) {
+		Cur().sync = i == 1 ? SyncTarget::Streaming : SyncTarget::Recording;
+		UpdateListItem(current);
+		ScheduleEditorRebuild();
+	});
+	gf->addRow(T("Settings.SyncTarget"), sync);
+
+	auto *format = new QComboBox();
+	{
+		const FormatInfo *mf = FindFormat(main.format);
+		format->addItem(T("Settings.SameAsRecording") + " (" + (mf ? QString::fromUtf8(mf->label) : "?") + ")",
+				"same");
+		for (auto &f : FormatTable()) {
+			if (f.audio_only != !c.video)
+				continue;
+			format->addItem(QString::fromUtf8(f.label), f.id);
+		}
+		int idx = format->findData(utf8(c.format));
+		format->setCurrentIndex(idx < 0 ? 0 : idx);
+	}
+	connect(format, &QComboBox::currentIndexChanged, this, [this, format](int) {
+		Cur().format = format->currentData().toString().toUtf8().constData();
+		ScheduleEditorRebuild();
+	});
+	gf->addRow(T("Settings.Format"), format);
+
+	auto *subdir = new QLineEdit(utf8(c.subdir));
+	subdir->setPlaceholderText(T("Settings.SubdirNone"));
+	auto *suffix = new QLineEdit(utf8(c.suffix));
+	auto *preview = new QLabel();
+	preview->setWordWrap(true);
+	preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	auto update_preview = [this, preview, fmt] {
+		const OutputConfig &cc = Cur();
+		QString p = T("Settings.RecordingFolder");
+		if (!cc.subdir.empty())
+			p += "/" + utf8(cc.subdir);
+		p += "/" + T("Settings.RecordingName") + utf8(cc.suffix) + "." + QString::fromUtf8(fmt->ext);
+		preview->setText(p);
+	};
+	update_preview();
+	connect(subdir, &QLineEdit::textEdited, this, [this, update_preview](const QString &t) {
+		Cur().subdir = t.trimmed().toUtf8().constData();
+		update_preview();
+	});
+	connect(suffix, &QLineEdit::textEdited, this, [this, update_preview](const QString &t) {
+		Cur().suffix = t.toUtf8().constData();
+		update_preview();
+	});
+	gf->addRow(T("Settings.Subdir"), subdir);
+	gf->addRow(T("Settings.Suffix"), suffix);
+	gf->addRow(T("Settings.SavePath"), preview);
+
+	auto *split_row = new QWidget();
+	auto *sh = new QHBoxLayout(split_row);
+	sh->setContentsMargins(0, 0, 0, 0);
+	auto *split = new QCheckBox(T("Settings.Split"));
+	split->setChecked(c.split);
+	auto *split_mb = new QSpinBox();
+	split_mb->setRange(16, 1024 * 1024);
+	split_mb->setSuffix(" MB");
+	split_mb->setValue((int)c.split_mb);
+	split_mb->setEnabled(c.split);
+	connect(split, &QCheckBox::toggled, this, [this, split_mb](bool on) {
+		Cur().split = on;
+		split_mb->setEnabled(on);
+	});
+	connect(split_mb, &QSpinBox::valueChanged, this, [this](int mb) { Cur().split_mb = mb; });
+	sh->addWidget(split);
+	sh->addWidget(split_mb);
+	sh->addStretch();
+	gf->addRow(T("Settings.SplitFile"), split_row);
+
+	v->addWidget(general);
+	v->addWidget(BuildVideoGroup(c, fmt));
+	v->addWidget(BuildAudioGroup(c, fmt));
+	v->addStretch();
+
+	scroll->setWidget(page);
+	int pos = scroll_pos;
+	if (const char *env = getenv("OBS_PROXY_RECORDER_SCROLL")) // test hook
+		pos = atoi(env);
+	if (scroll->verticalScrollBar())
+		QTimer::singleShot(0, this, [this, pos] { scroll->verticalScrollBar()->setValue(pos); });
+}
+
+QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
+{
+	auto *group = new QGroupBox(T("Settings.Video"));
+	group->setCheckable(true);
+	group->setChecked(c.video);
+	connect(group, &QGroupBox::toggled, this, [this](bool on) {
+		OutputConfig &cc = Cur();
+		cc.video = on;
+		/* keep the container sensible for the new kind of output */
+		const FormatInfo *f = cc.format == "same" ? nullptr : FindFormat(cc.format);
+		if (f && f->audio_only == on)
+			cc.format = on ? "same" : "wav";
+		if (!on && cc.format == "same")
+			cc.format = "wav";
+		ScheduleEditorRebuild();
+	});
+	auto *f = new QFormLayout(group);
+	if (!c.video) {
+		auto *note = new QLabel(T("Settings.VideoDisabledNote"));
+		note->setWordWrap(true);
+		f->addRow(note);
+		return group;
+	}
+
+	const std::string main_id = MainVideoEncoderId(c.sync);
+	auto *enc = new QComboBox();
+	enc->addItem(T("Settings.SameAsRecording") + " (" + utf8(encoder_display_name(main_id)) + ")", "same");
+	{
+		const char *id = nullptr;
+		for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
+			if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO)
+				continue;
+			if (obs_get_encoder_caps(id) & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL))
+				continue;
+			if (!FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(id)))
+				continue;
+			enc->addItem(utf8(encoder_display_name(id)), id);
+		}
+		int idx = enc->findData(utf8(c.video_encoder));
+		if (idx < 0 && c.video_encoder != "same") {
+			enc->addItem(utf8(c.video_encoder) + " (" + T("Settings.Unavailable") + ")", utf8(c.video_encoder));
+			idx = enc->count() - 1;
+		}
+		enc->setCurrentIndex(idx < 0 ? 0 : idx);
+	}
+	connect(enc, &QComboBox::currentIndexChanged, this, [this, enc](int) {
+		Cur().video_encoder = enc->currentData().toString().toUtf8().constData();
+		ScheduleEditorRebuild();
+	});
+	f->addRow(T("Settings.VideoEncoder"), enc);
+
+	const std::string eff_id = c.video_encoder == "same" ? main_id : c.video_encoder;
+	if (c.video_encoder == "same" && main_id.empty()) {
+		f->addRow(new QLabel(T("Settings.MainEncoderUnknown")));
+	}
+	if (!eff_id.empty() && !FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(eff_id.c_str()))) {
+		auto *warn = new QLabel(T("Settings.CodecFormatMismatch"));
+		warn->setStyleSheet("color: #e0a040;");
+		warn->setWordWrap(true);
+		f->addRow(warn);
+	}
+
+	/* rescale */
+	auto *rescale = new QCheckBox(T("Settings.Rescale"));
+	rescale->setChecked(c.rescale);
+	auto *long_side = side_spin(c.long_side);
+	auto *short_side = side_spin(c.short_side);
+	auto *filter = new QComboBox();
+	filter->addItem(T("Settings.Scale.Bilinear"), "bilinear");
+	filter->addItem(T("Settings.Scale.Area"), "area");
+	filter->addItem(T("Settings.Scale.Bicubic"), "bicubic");
+	filter->addItem(T("Settings.Scale.Lanczos"), "lanczos");
+	filter->setCurrentIndex(std::max(0, filter->findData(utf8(c.scale_filter))));
+	auto *res = new QLabel();
+	auto update_res = [this, res, long_side, short_side, filter] {
+		const OutputConfig &cc = Cur();
+		long_side->setEnabled(cc.rescale);
+		short_side->setEnabled(cc.rescale);
+		filter->setEnabled(cc.rescale);
+		uint32_t cx = 0, cy = 0, ox = 0, oy = 0;
+		MainVideoSize(cc.sync, cx, cy);
+		ComputeScaledSize(cc, cx, cy, ox, oy);
+		res->setText(QString("%1x%2 → %3x%4").arg(cx).arg(cy).arg(ox).arg(oy));
+		UpdateError();
+	};
+	connect(rescale, &QCheckBox::toggled, this, [this, update_res](bool on) {
+		Cur().rescale = on;
+		update_res();
+	});
+	connect(long_side, &QSpinBox::valueChanged, this, [this, update_res](int px) {
+		Cur().long_side = px;
+		update_res();
+	});
+	connect(short_side, &QSpinBox::valueChanged, this, [this, update_res](int px) {
+		Cur().short_side = px;
+		update_res();
+	});
+	connect(filter, &QComboBox::currentIndexChanged, this, [this, filter](int) {
+		Cur().scale_filter = filter->currentData().toString().toUtf8().constData();
+	});
+	update_res();
+	f->addRow(rescale);
+	f->addRow(T("Settings.LongSide"), long_side);
+	f->addRow(T("Settings.ShortSide"), short_side);
+	f->addRow(T("Settings.ScaleFilter"), filter);
+	f->addRow(T("Settings.Resolution"), res);
+
+	/* encoder settings */
+	if (!eff_id.empty() && EncoderRegistered(eff_id.c_str())) {
+		auto *props_box = new QGroupBox(T("Settings.EncoderSettings"));
+		auto *pv = new QVBoxLayout(props_box);
+		auto *note = new QLabel(T("Settings.BFramesNote"));
+		note->setWordWrap(true);
+		pv->addWidget(note);
+
+		obs_data_t *settings = c.GetVideoSettings(eff_id.c_str());
+		const std::string id_copy = eff_id;
+		auto *view = new EncoderPropertiesView(
+			eff_id.c_str(), settings, {"bf", "bframes"},
+			[this, settings, id_copy] { Cur().SetVideoSettings(id_copy.c_str(), settings); }, props_box);
+		obs_data_release(settings);
+		pv->addWidget(view);
+
+		auto *reset = new QPushButton(T("Settings.ResetEncoder"));
+		connect(reset, &QPushButton::clicked, this, [this, id_copy] {
+			Cur().ResetVideoSettings(id_copy.c_str());
+			ScheduleEditorRebuild();
+		});
+		auto *rh = new QHBoxLayout();
+		rh->addStretch();
+		rh->addWidget(reset);
+		pv->addLayout(rh);
+		f->addRow(props_box);
+	}
+	return group;
+}
+
+QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
+{
+	auto *group = new QGroupBox(T("Settings.Audio"));
+	group->setCheckable(true);
+	group->setChecked(c.audio);
+	connect(group, &QGroupBox::toggled, this, [this](bool on) {
+		Cur().audio = on;
+		ScheduleEditorRebuild();
+	});
+	auto *f = new QFormLayout(group);
+	if (!c.audio)
+		return group;
+
+	auto *codec = new QComboBox();
+	codec->addItem(T("Settings.SameAsRecording"), "same");
+	for (auto &ac : AudioCodecTable()) {
+		if (!FormatSupportsAudioCodec(*fmt, ac.id))
+			continue;
+		if (!PickAudioEncoder(ac, "auto"))
+			continue; // no encoder in this OBS
+		codec->addItem(strchr(ac.label, '.') ? T(ac.label) : QString::fromUtf8(ac.label), ac.id);
+	}
+	int idx = codec->findData(utf8(c.audio_codec));
+	if (idx < 0) {
+		/* incompatible with the container now: show what will be used */
+		auto *warn = new QLabel(T("Settings.AudioCodecMismatch").arg(DefaultAudioCodecForFormat(*fmt)));
+		warn->setStyleSheet("color: #e0a040;");
+		warn->setWordWrap(true);
+		f->addRow(warn);
+		idx = codec->findData(DefaultAudioCodecForFormat(*fmt));
+	}
+	codec->setCurrentIndex(idx < 0 ? 0 : idx);
+	connect(codec, &QComboBox::currentIndexChanged, this, [this, codec](int) {
+		OutputConfig &cc = Cur();
+		cc.audio_codec = codec->currentData().toString().toUtf8().constData();
+		cc.audio_encoder = "auto";
+		if (cc.audio_codec == "opus")
+			cc.audio_bitrate = 192;
+		ScheduleEditorRebuild();
+	});
+	f->addRow(T("Settings.AudioCodec"), codec);
+
+	if (c.audio_codec == "same") {
+		auto *note = new QLabel(T("Settings.AudioSameNote"));
+		note->setWordWrap(true);
+		f->addRow(note);
+		return group;
+	}
+
+	const AudioCodecInfo *ac = FindAudioCodec(c.audio_codec);
+	if (!ac)
+		return group;
+
+	auto *enc = new QComboBox();
+	if (ac->encoders.size() > 1) {
+		const char *picked = PickAudioEncoder(*ac, "auto");
+		enc->addItem(T("Settings.AutoSelect") + " (" + utf8(encoder_display_name(picked ? picked : "")) + ")",
+			     "auto");
+	}
+	for (const char *e : ac->encoders) {
+		if (EncoderRegistered(e))
+			enc->addItem(utf8(encoder_display_name(e)), e);
+	}
+	enc->setCurrentIndex(std::max(0, enc->findData(utf8(c.audio_encoder))));
+	connect(enc, &QComboBox::currentIndexChanged, this, [this, enc](int) {
+		Cur().audio_encoder = enc->currentData().toString().toUtf8().constData();
+	});
+	f->addRow(T("Settings.AudioEncoder"), enc);
+
+	if (ac->lossless) {
+		f->addRow(new QLabel(T("Settings.LosslessNote")));
+	} else {
+		const bool aac = c.audio_codec == "aac";
+		auto *bitrate = new QSpinBox();
+		bitrate->setRange(32, aac ? 512 : 510);
+		bitrate->setSingleStep(aac ? 32 : 8);
+		bitrate->setSuffix(" kbps");
+		bitrate->setValue(c.audio_bitrate);
+		connect(bitrate, &QSpinBox::valueChanged, this, [this](int kbps) { Cur().audio_bitrate = kbps; });
+
+		if (aac) {
+			auto *rc = new QComboBox();
+			rc->addItem(T("Settings.AacVbr"), "vbr");
+			rc->addItem("CBR", "cbr");
+			rc->setCurrentIndex(c.audio_rate_control == "cbr" ? 1 : 0);
+			connect(rc, &QComboBox::currentIndexChanged, this, [this, rc](int) {
+				Cur().audio_rate_control = rc->currentData().toString().toUtf8().constData();
+				ScheduleEditorRebuild();
+			});
+			f->addRow(T("Settings.RateControl"), rc);
+			if (c.audio_rate_control != "cbr") {
+				bitrate->setVisible(false);
+				if (!AacVbrAvailable()) {
+					auto *note = new QLabel(T("Settings.AacVbrUnavailable"));
+					note->setStyleSheet("color: #e0a040;");
+					note->setWordWrap(true);
+					f->addRow(note);
+				}
+			} else {
+				f->addRow(T("Settings.Bitrate"), bitrate);
+			}
+		} else {
+			f->addRow(T("Settings.Bitrate"), bitrate);
+		}
+	}
+
+	auto *tracks = new QWidget();
+	auto *th = new QHBoxLayout(tracks);
+	th->setContentsMargins(0, 0, 0, 0);
+	for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
+		auto *cb = new QCheckBox(QString::number(i + 1));
+		cb->setChecked(c.audio_tracks & (1u << i));
+		connect(cb, &QCheckBox::toggled, this, [this, i](bool on) {
+			uint32_t &t = Cur().audio_tracks;
+			t = on ? (t | (1u << i)) : (t & ~(1u << i));
+			UpdateError();
+		});
+		th->addWidget(cb);
+	}
+	th->addStretch();
+	f->addRow(T("Settings.AudioTracks"), tracks);
+	return group;
+}
+
+/* ------------------------------------------------------------------------- */
+
+bool SettingsDialog::Validate(QString &message, int &row)
+{
+	for (size_t i = 0; i < work.outputs.size(); i++) {
+		const OutputConfig &c = work.outputs[i];
+		const QString name = utf8(c.name);
+		row = (int)i;
+		if (!c.video && !c.audio) {
+			message = T("Settings.Error.Nothing").arg(name);
+			return false;
+		}
+		if (c.video && c.rescale && c.long_side <= 0 && c.short_side <= 0) {
+			message = T("Settings.Error.BothAuto").arg(name);
+			return false;
+		}
+		if (c.audio && c.audio_codec != "same" && !c.audio_tracks) {
+			message = T("Settings.Error.NoTracks").arg(name);
+			return false;
+		}
+		if (c.video && c.subdir.empty() && c.suffix.empty() && c.format == "same") {
+			message = T("Settings.Error.SameName").arg(name);
+			return false;
+		}
+	}
+	row = -1;
+	return true;
+}
+
+void SettingsDialog::UpdateError()
+{
+	QString msg;
+	int row;
+	Validate(msg, row);
+	error_label->setText(msg);
+}
+
+bool SettingsDialog::ApplyChanges()
+{
+	QString msg;
+	int row;
+	if (!Validate(msg, row)) {
+		if (row >= 0 && row != current)
+			SelectRow(row);
+		QMessageBox::warning(this, windowTitle(), msg);
+		return false;
+	}
+	GlobalConfig() = work;
+	GlobalConfig().Save();
+	return true;
+}
+
+/* ------------------------------------------------------------------------- */
+
+void OpenSettingsDialog()
+{
+	static QPointer<SettingsDialog> dialog;
+	if (dialog) {
+		dialog->raise();
+		dialog->activateWindow();
+		return;
+	}
+	auto *main = static_cast<QWidget *>(obs_frontend_get_main_window());
+	dialog = new SettingsDialog(main);
+	blog(LOG_INFO, "[obs-proxy-recorder] settings dialog opened");
+	dialog->show();
+}

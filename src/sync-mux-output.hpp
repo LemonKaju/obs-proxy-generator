@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -23,6 +24,9 @@ struct CutPlan {
 	std::vector<int64_t> video_tail_pts;
 	/* Largest sys_dts_usec of a kept audio packet (track 0), or INT64_MIN. */
 	int64_t audio_last_sys_dts = INT64_MIN;
+	/* Duration of one main audio packet; the main audio ends at
+	 * audio_last_sys_dts + audio_frame_usec. 0 = unknown. */
+	double audio_frame_usec = 0.0;
 };
 
 /*

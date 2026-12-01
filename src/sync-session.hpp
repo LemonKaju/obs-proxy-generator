@@ -2,6 +2,7 @@
 
 #include <obs.h>
 
+#include "config.hpp"
 #include "sync-mux-output.hpp"
 
 #include <atomic>
@@ -14,16 +15,18 @@
 
 /*
  * One extra output (proxy / scaled copy / audio-only) that runs in lockstep
- * with OBS's main recording output.
+ * with OBS's main recording (or streaming) output.
  */
 struct ExtraOutput {
 	std::string label;
-	std::string suffix; // appended to the main file stem, e.g. "_Proxy"
-	std::string subdir; // relative to the main file directory, e.g. "Proxies"
+	OutputConfig cfg;
+	const FormatInfo *format = nullptr; // resolved container
 
 	obs_output_t *output = nullptr;
+	/* For audio-only outputs this is an "anchor" encoder that only exists to
+	 * put the output on the encoder group's start frame. */
 	obs_encoder_t *video_encoder = nullptr;
-	obs_encoder_t *audio_encoder = nullptr;
+	std::vector<obs_encoder_t *> audio_encoders; // our own (not shared) audio encoders
 
 	/* Started instead of `output` when the real output fails to start, so
 	 * that the encoder group (and thus the main recording) is not stalled. */
@@ -46,18 +49,20 @@ struct ExtraOutput {
 void TracePacket(std::mutex &m, std::vector<std::pair<int, int64_t>> &trace, const struct encoder_packet *pkt);
 
 /*
- * Lifetime of one OBS recording (STARTING -> all extra outputs stopped).
+ * Lifetime of one OBS recording/stream (STARTING -> all extra outputs stopped).
  */
 class SyncSession : public std::enable_shared_from_this<SyncSession> {
 public:
-	static std::shared_ptr<SyncSession> Create();
+	static std::shared_ptr<SyncSession> Create(SyncTarget target, const std::vector<OutputConfig> &outputs);
 	~SyncSession();
 
-	/* Called from OBS_FRONTEND_EVENT_RECORDING_STARTING (UI thread). */
+	SyncTarget Target() const { return target; }
+
+	/* Called from the *_STARTING frontend event (UI thread). */
 	bool Prepare();
 	/* Queued right after the main output was started (UI thread). */
 	void StartExtras();
-	/* OBS_FRONTEND_EVENT_RECORDING_STOPPED */
+	/* *_STOPPED frontend event */
 	void OnMainStopped();
 
 	bool Finished() const;
@@ -73,7 +78,9 @@ private:
 	SyncSession() = default;
 
 	obs_encoder_t *FindMainVideoEncoder();
-	bool CreateProxy(uint32_t base_cx, uint32_t base_cy);
+	bool CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy);
+	void AttachAudio(ExtraOutput &x);
+	std::string MakePath(const ExtraOutput &x, const std::string &dir, const std::string &stem);
 	bool CreateGate();
 	void StartGate();
 	void StartNullFallback(ExtraOutput &extra);
@@ -85,6 +92,10 @@ private:
 				 void *param);
 	static void OnExtraPacket(obs_output_t *output, struct encoder_packet *pkt,
 				  struct encoder_packet_time *pkt_time, void *param);
+
+	SyncTarget target = SyncTarget::Recording;
+	std::vector<OutputConfig> configs;
+	std::string main_format; // our format id used for "same"
 
 	obs_output_t *main_output = nullptr;
 	obs_encoder_t *main_video_encoder = nullptr;

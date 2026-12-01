@@ -147,7 +147,8 @@ def write_ini(path: Path, sections: dict[str, dict[str, object]]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8-sig")
 
 
-def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str) -> None:
+def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
+              outputs: list[str]) -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
     write_ini(
@@ -184,6 +185,11 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
     ws.write_text(json.dumps({"alerts_enabled": False, "auth_required": True, "first_load": False,
                               "server_enabled": True, "server_password": password,
                               "server_port": PORT}))
+    # Plugin outputs: only the preset id; the plugin fills in the preset's values.
+    pc = cfg / "plugin_config" / "obs-proxy-recorder" / "config.json"
+    pc.parent.mkdir(parents=True, exist_ok=True)
+    pc.write_text(json.dumps({"version": 1, "enabled": True,
+                              "outputs": [{"preset": o, "name": o} for o in outputs]}))
 
 
 def deploy_plugin(obs_root: Path) -> None:
@@ -272,9 +278,47 @@ def parse_dur(s: dict) -> float:
     return float("nan")
 
 
-def proxy_path_for(main: str) -> str:
+AUDIO_ONLY = {"wav": ".wav", "flac": ".flac"}
+SUFFIX = {"proxy": "_Proxy", "540": "_540", "720": "_720", "2k": "_1080_2K"}
+
+
+def output_path_for(main: str, preset: str) -> str:
     p = Path(main)
-    return str(p.parent / "Proxies" / f"{p.stem}_Proxy{p.suffix}")
+    if preset in AUDIO_ONLY:
+        return str(p.parent / f"{p.stem}{AUDIO_ONLY[preset]}")
+    sub = p.parent / "Proxies" if preset == "proxy" else p.parent
+    return str(sub / f"{p.stem}{SUFFIX[preset]}{p.suffix}")
+
+
+def audio_end(path: str) -> float:
+    """End of the first audio track's decoded timeline (last pts + duration).
+    Unlike the DURATION tag this excludes the encoder priming."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "packet=pts_time,duration_time", "-of", "csv=p=0", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    end = float("nan")
+    for line in out.splitlines():
+        parts = line.strip().strip(",").split(",")
+        if len(parts) >= 2 and parts[0] not in ("", "N/A") and parts[1] not in ("", "N/A"):
+            e = float(parts[0]) + float(parts[1])
+            end = e if end != end else max(end, e)
+    return end
+
+
+def probe_audio(path: str) -> dict:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=duration,codec_name:stream_tags=DURATION:format=duration", "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    j = json.loads(out)
+    st = j["streams"][0]
+    d = parse_dur(st)
+    if d != d:  # nan
+        d = float(j["format"].get("duration") or "nan")
+    return {"a_dur": d, "codec": st.get("codec_name")}
 
 
 def wait_file_stable(path: str, timeout: float = 30) -> bool:
@@ -294,6 +338,87 @@ def wait_file_stable(path: str, timeout: float = 30) -> bool:
     return False
 
 
+def wait_file_stable_audio(path: str, timeout: float = 30) -> bool:
+    end = time.time() + timeout
+    last = -1
+    while time.time() < end:
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            if size == last and size > 0:
+                try:
+                    probe_audio(path)
+                    return True
+                except Exception:
+                    pass
+            last = size
+        time.sleep(0.5)
+    return False
+
+
+def ui_shot(exe: Path, png: str, row: int, scroll: int = 0) -> int:
+    """Start OBS with the settings dialog open and screenshot that window."""
+    env = dict(os.environ, OBS_PROXY_RECORDER_OPEN_SETTINGS=str(row), OBS_PROXY_RECORDER_SCROLL=str(scroll))
+    proc = subprocess.Popen(
+        [str(exe), "--portable", "--multi", "--disable-shutdown-check", "--disable-updater",
+         "--disable-missing-files-check"],
+        cwd=exe.parent, env=env,
+    )
+    try:
+        time.sleep(15)
+        script = r"""
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class W {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public struct RECT { public int L, T, R, B; }
+  public static List<IntPtr> Find(uint want) {
+    var res = new List<IntPtr>();
+    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pid == want && IsWindowVisible(h)) res.Add(h); return true; }, IntPtr.Zero);
+    return res;
+  }
+}
+'@
+[W]::SetProcessDPIAware() | Out-Null
+$target = $null
+foreach ($h in [W]::Find(%d)) {
+  $sb = New-Object System.Text.StringBuilder 256
+  [W]::GetWindowText($h, $sb, 256) | Out-Null
+  $t = $sb.ToString()
+  Write-Output "window: '$t'"
+  if ($t -like '*Recorder*' -or $t -like 'Settings.*') { $target = $h }
+}
+if (-not $target) { Write-Output 'dialog not found'; exit 1 }
+[W]::SetForegroundWindow($target) | Out-Null
+Start-Sleep -Milliseconds 700
+$r = New-Object W+RECT
+[W]::GetWindowRect($target, [ref]$r) | Out-Null
+$bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+$bmp.Save('%s')
+Write-Output "saved $($bmp.Width)x$($bmp.Height)"
+""" % (proc.pid, png.replace("'", "''"))
+        out = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, text=True)
+        print(out.stdout.strip(), out.stderr.strip())
+        return out.returncode
+    finally:
+        subprocess.run(["pwsh", "-NoProfile", "-Command",
+                        f"(Get-Process -Id {proc.pid}).CloseMainWindow() | Out-Null"], check=False)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 # --------------------------------------------------------------------------
 
 
@@ -307,6 +432,12 @@ def main() -> int:
     ap.add_argument("--max", type=float, default=8.0)
     ap.add_argument("--codes", action="store_true",
                     help="also decode the source frame number of first/last frames")
+    ap.add_argument("--ui-shot", metavar="PNG",
+                    help="only open the settings dialog (row --ui-row) and save a screenshot")
+    ap.add_argument("--ui-row", type=int, default=0)
+    ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
+    ap.add_argument("--outputs", default="proxy",
+                    help="comma-separated presets to configure (proxy,540,720,wav,flac)")
     args = ap.parse_args()
 
     obs_root = Path(args.obs).resolve()
@@ -317,10 +448,13 @@ def main() -> int:
     make_media(media, args.fps)
 
     password = secrets.token_urlsafe(18)
-    configure(obs_root, rec_dir, args.variant, args.fps, password)
+    outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
+    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs)
     deploy_plugin(obs_root)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
+    if args.ui_shot:
+        return ui_shot(exe, args.ui_shot, args.ui_row, args.ui_scroll)
     proc = subprocess.Popen(
         [str(exe), "--portable", "--multi", "--disable-shutdown-check", "--disable-updater",
          "--disable-missing-files-check"],
@@ -368,36 +502,63 @@ def main() -> int:
             obs.call("StartRecord")
             time.sleep(dur)
             main_path = obs.call("StopRecord")["outputPath"]
-            proxy = proxy_path_for(main_path)
-            ok = wait_file_stable(main_path) and wait_file_stable(proxy)
-            if not ok:
-                print(f"[{i}] missing/unfinished file: {main_path} / {proxy}")
+            for _ in range(120):
+                if not obs.call("GetRecordStatus")["outputActive"]:
+                    break
+                time.sleep(0.25)
+            if not wait_file_stable(main_path):
+                print(f"[{i}] main file unfinished: {main_path}")
                 results.append(False)
                 continue
-            m, p = probe(main_path), probe(proxy)
-            same = (m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
-                    and (m["a_dur"] is None or abs(m["a_dur"] - p["a_dur"]) < 0.001))
-            line = (f"[{i}] {dur:5.2f}s main={m['frames']}f/{m['v_dur']:.4f}s "
-                    f"proxy={p['frames']}f/{p['v_dur']:.4f}s ({p['size']}) "
-                    f"a_dur main={m['a_dur']:.4f} proxy={p['a_dur']:.4f} -> {'OK' if same else 'MISMATCH'}")
-            if args.codes and m["frames"] > 2:
-                mf, ml = frame_code(main_path, 0), frame_code(main_path, m["frames"] - 1)
-                pf, pl = frame_code(proxy, 0), frame_code(proxy, p["frames"] - 1)
-                # The proxy holds consecutive frames; when the main recording
-                # has a B-frame hole at its tail, the proxy's last timestamps
-                # are remapped to match, so only its *content* may lag by the
-                # size of that hole.
-                period = 30 * args.fps  # test pattern loops every 30 s
-                # (a loop restart of the media source may repeat a frame, so
-                # only judge the tail when the clip did not wrap)
-                wrapped = pf + p["frames"] - 1 >= period
-                aligned = mf >= 0 and mf == pf and (wrapped or pl == pf + p["frames"] - 1)
-                tail_lag = (ml - pl) % period
-                same = same and aligned
-                line += (f" | src-frame first main={mf} proxy={pf}, last main={ml} proxy={pl} "
-                         f"(tail content lag {tail_lag}) {'aligned' if aligned else 'SHIFTED'}")
-            print(line, flush=True)
-            results.append(same)
+            m = probe(main_path)
+            for preset in outputs:
+                path = output_path_for(main_path, preset)
+                if preset in AUDIO_ONLY:
+                    ok = wait_file_stable_audio(path)
+                    if not ok:
+                        print(f"[{i}] {preset}: missing/unfinished {path}")
+                        results.append(False)
+                        continue
+                    a = probe_audio(path)
+                    m_end = audio_end(main_path)
+                    diff_ms = (a["a_dur"] - m_end) * 1000
+                    # WAV is cut to the exact sample (MKV timestamps are in ms);
+                    # FLAC only at its (larger) frames
+                    tol = 1.5 if preset == "wav" else 60.0
+                    same = abs(diff_ms) < tol
+                    print(f"[{i}] {preset:5s} {dur:5.2f}s main audio end={m_end:.4f} "
+                          f"{preset}={a['a_dur']:.4f} ({a['codec']}, diff {diff_ms:+.2f}ms) -> "
+                          f"{'OK' if same else 'MISMATCH'}", flush=True)
+                    results.append(same)
+                    continue
+                if not wait_file_stable(path):
+                    print(f"[{i}] {preset}: missing/unfinished {path}")
+                    results.append(False)
+                    continue
+                p = probe(path)
+                same = (m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
+                        and (m["a_dur"] is None or abs(m["a_dur"] - p["a_dur"]) < 0.001))
+                line = (f"[{i}] {preset:5s} {dur:5.2f}s main={m['frames']}f/{m['v_dur']:.4f}s "
+                        f"out={p['frames']}f/{p['v_dur']:.4f}s ({p['size']}) "
+                        f"a_dur main={m['a_dur']:.4f} out={p['a_dur']:.4f} -> {'OK' if same else 'MISMATCH'}")
+                if args.codes and m["frames"] > 2:
+                    mf, ml = frame_code(main_path, 0), frame_code(main_path, m["frames"] - 1)
+                    pf, pl = frame_code(path, 0), frame_code(path, p["frames"] - 1)
+                    # The output holds consecutive frames; when the main recording
+                    # has a B-frame hole at its tail, the output's last timestamps
+                    # are remapped to match, so only its *content* may lag by the
+                    # size of that hole.
+                    period = 30 * args.fps  # test pattern loops every 30 s
+                    # (a loop restart of the media source may repeat a frame, so
+                    # only judge the tail when the clip did not wrap)
+                    wrapped = pf + p["frames"] - 1 >= period
+                    aligned = mf >= 0 and mf == pf and (wrapped or pl == pf + p["frames"] - 1)
+                    tail_lag = (ml - pl) % period
+                    same = same and aligned
+                    line += (f" | src-frame first main={mf} out={pf}, last main={ml} out={pl} "
+                             f"(tail lag {tail_lag}) {'aligned' if aligned else 'SHIFTED'}")
+                print(line, flush=True)
+                results.append(same)
             time.sleep(1)
     finally:
         # Close OBS gracefully (WM_CLOSE) so logs/configs are flushed.
