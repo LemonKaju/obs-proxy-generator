@@ -9,7 +9,10 @@
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 
+#include <QAbstractSpinBox>
+#include <QApplication>
 #include <QCheckBox>
+#include <QEvent>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -47,6 +50,30 @@ static std::string encoder_display_name(const std::string &id)
 	const char *n = id.empty() ? nullptr : obs_encoder_get_display_name(id.c_str());
 	return n ? n : id;
 }
+
+/* Mouse-wheel over a number field must not change it (too easy to hit while
+ * scrolling). Installed on the application but only acts inside `dialog`;
+ * the ignored event goes on to the parent, so the page still scrolls. */
+class WheelBlocker : public QObject {
+public:
+	explicit WheelBlocker(QWidget *dialog_) : QObject(dialog_), dialog(dialog_) {}
+
+protected:
+	bool eventFilter(QObject *obj, QEvent *event) override
+	{
+		if (event->type() == QEvent::Wheel) {
+			auto *spin = qobject_cast<QAbstractSpinBox *>(obj);
+			if (spin && spin->window() == dialog) {
+				event->ignore();
+				return true;
+			}
+		}
+		return QObject::eventFilter(obj, event);
+	}
+
+private:
+	QWidget *dialog;
+};
 
 class SettingsDialog : public QDialog {
 public:
@@ -86,6 +113,8 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent), work(GlobalCo
 {
 	setWindowTitle(T("Settings.Title"));
 	setAttribute(Qt::WA_DeleteOnClose);
+	/* removed automatically when the dialog (its parent) is destroyed */
+	qApp->installEventFilter(new WheelBlocker(this));
 	resize(980, 720);
 
 	auto *root = new QVBoxLayout(this);
