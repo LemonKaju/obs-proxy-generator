@@ -280,7 +280,7 @@ static OutputConfig scaled_preset(const char *id, const char *text_key, int long
 	c.video = true;
 	c.video_encoder = "same";
 	c.quality = 15;
-	c.exact = false; // B-frames allowed: these are recordings in their own right
+	c.exact = true; // a scaled recording may itself get a proxy made from it later
 	c.rescale = true;
 	c.long_side = long_side;
 	c.short_side = 0;

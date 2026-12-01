@@ -81,9 +81,10 @@ cmake --build --preset windows-x64
 
 - 設定は `obs_module_config_path("config.json")`。出力ごとに `preset` を持ち、ファイルに無い項目はそのプリセットの値で補う。
 - 映像エンコーダー設定はエンコーダー id ごとに保存。未編集なら「OBS 既定値 + 品質(CRF/CQP/ICQ のどれか)」。
-- 出力ごとの `exact`（完全一致）: オン（プロキシ/カスタム既定）は B フレームを作成時に無効化
-  （`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）し、末尾を CutPlan で合わせる。
-  オフ（540〜4K 既定）は B フレーム可、映像末尾は OBS の muxer と同じ「sys_dts < stop」で切る（開始は同期）。
+- 出力ごとの `exact`（完全一致）: 全プリセットで既定オン（追加録画からさらにプロキシを作る用途のため）。
+  オンは B フレームを作成時に無効化（`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）し、
+  末尾を CutPlan で合わせる。ユーザーが任意でオフにすると B フレーム可、映像末尾は OBS の muxer と同じ
+  「sys_dts < stop」で切る（開始は同期）。UI にはプロキシ用途ではオン必須である旨を常時表示。
 - フォーマット変更時は互換性のないエンコーダーをリセット（OBS 設定画面と同じ意図）。WebM は常に
   AV1（NVIDIA > AMD > Intel > SVT-AV1。AOM は遅いので自動選択しない）+ Opus を自動選択。
 - 音声トラックの既定はプロファイルの `RecTracks`（プロキシ/カスタム/WAV/FLAC 追加時）。

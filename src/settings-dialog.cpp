@@ -516,12 +516,17 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 
 	auto *exact = new QCheckBox(T("Settings.Exact"));
 	exact->setChecked(c.exact);
-	exact->setToolTip(T("Settings.ExactTip"));
 	connect(exact, &QCheckBox::toggled, this, [this](bool on) {
 		Cur().exact = on;
 		ScheduleEditorRebuild();
 	});
 	f->addRow(exact);
+	/* Always visible: turning this off breaks use as a proxy. */
+	auto *exact_note = new QLabel(T("Settings.ExactNote"));
+	exact_note->setWordWrap(true);
+	if (!c.exact)
+		exact_note->setStyleSheet("color: #e0a040;");
+	f->addRow(exact_note);
 
 	/* rescale */
 	auto *rescale = new QCheckBox(T("Settings.Rescale"));

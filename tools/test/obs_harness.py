@@ -395,7 +395,7 @@ foreach ($h in [W]::Find(%d)) {
   [W]::GetWindowText($h, $sb, 256) | Out-Null
   $t = $sb.ToString()
   Write-Output "window: '$t'"
-  if ($t -like '*Recorder*' -or $t -like 'Settings.*') { $target = $h }
+  if ($t -like '*Video Proxy Generator*' -or $t -like 'Settings.*') { $target = $h }
 }
 if (-not $target) { Write-Output 'dialog not found'; exit 1 }
 # Render only the dialog itself (PW_RENDERFULLCONTENT): never copy the screen,
