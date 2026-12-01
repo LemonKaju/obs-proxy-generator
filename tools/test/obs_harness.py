@@ -147,14 +147,26 @@ def write_ini(path: Path, sections: dict[str, dict[str, object]]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8-sig")
 
 
+def obs_version(obs_root: Path) -> tuple[int, int, int]:
+    """Product version of the portable OBS (e.g. (32, 1, 2))."""
+    exe = obs_root / "bin" / "64bit" / "obs64.exe"
+    out = subprocess.run(["pwsh", "-NoProfile", "-Command", f"(Get-Item '{exe}').VersionInfo.ProductVersion"],
+                         capture_output=True, text=True).stdout.strip()
+    parts = [int(x) for x in out.split(".")[:3] if x.isdigit()]
+    return tuple((parts + [0, 0, 0])[:3]) if parts else (33, 0, 3)
+
+
 def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
-              outputs: list[str]) -> None:
+              outputs: list[str], main_split: bool = False) -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
+    major, minor, patch = obs_version(obs_root)
+    # LastVersion = MAKE_SEMANTIC_VERSION of the running OBS, so no
+    # "what's new" / migration prompts appear.
     write_ini(
         cfg / "global.ini",
         {"General": {"EnableAutoUpdates": "false", "InfoIncrement": -1, "Pre33.0Migrated": "true",
-                     "LastVersion": 553648131}},
+                     "LastVersion": (major << 24) | (minor << 16) | patch}},
     )
     write_ini(
         cfg / "user.ini",
@@ -177,7 +189,10 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
             "SimpleOutput": {"FilePath": rec, "RecFormat2": fmt, "RecQuality": quality or "Small",
                              "RecEncoder": "x264", "StreamEncoder": "x264"},
             "AdvOut": {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
-                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": 1},
+                       "RecEncoder": "obs_x264", "Encoder": "obs_x264", "RecTracks": 1,
+                       # OBS's own automatic splitting (advanced mode); 15 min never triggers in tests
+                       "RecSplitFile": "true" if main_split else "false", "RecSplitFileType": "Time",
+                       "RecSplitFileTime": 15},
         },
     )
     ws = cfg / "plugin_config" / "obs-websocket" / "config.json"
@@ -439,6 +454,8 @@ def main() -> int:
                     help="only open the settings dialog (row --ui-row) and save a screenshot")
     ap.add_argument("--ui-row", type=int, default=0)
     ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
+    ap.add_argument("--main-split", action="store_true",
+                    help="enable OBS's automatic file splitting (advanced mode)")
     ap.add_argument("--outputs", default="proxy",
                     help="comma-separated presets to configure (proxy,540,720,wav,flac)")
     args = ap.parse_args()
@@ -452,7 +469,7 @@ def main() -> int:
 
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
-    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs)
+    configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split)
     deploy_plugin(obs_root)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"

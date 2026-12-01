@@ -116,8 +116,12 @@ private:
 	bool cut_resolved = false;
 	int64_t main_kept_video = 0;
 	int64_t main_first_pts = INT64_MIN;
-	std::deque<int64_t> main_tail_pts;
+	std::deque<int64_t> main_tail_pts; // arrival (decode) order
 	int64_t main_audio_last = INT64_MIN;
+	int64_t main_audio_prev = INT64_MIN; // the kept audio packet before main_audio_last
+	/* OBS < 33 Hybrid MP4 (mp4_output) never writes the last packet of each
+	 * track: its final flush only wrote packets whose duration it knew. */
+	bool main_drops_last_packet = false;
 
 	std::atomic<int64_t> main_first_video_dts{INT64_MIN};
 	std::atomic<int64_t> main_video_packets{0};

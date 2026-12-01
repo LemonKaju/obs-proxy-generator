@@ -231,6 +231,9 @@ obs_encoder_t *SyncSession::FindMainVideoEncoder()
 		return nullptr;
 	}
 	main_format = info.format;
+	if (info.split)
+		obs_log(LOG_WARNING, "[sync] OBS automatic file splitting is on: extra outputs are not split and "
+				     "will not match the individual recording files");
 
 	obs_encoder_t *enc = obs_get_encoder_by_name(info.encoder_name.c_str());
 	if (!enc) {
@@ -319,7 +322,10 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	obs_data_set_string(os, "muxer_settings", x->format->muxer_settings);
 	obs_data_set_bool(os, "audio_only", !cfg.video);
 	obs_data_set_bool(os, "exact", cfg.exact || !cfg.video);
-	obs_data_set_int(os, "split_bytes", cfg.split && cfg.split_mb > 0 ? cfg.split_mb * 1024 * 1024 : 0);
+	/* A frame-exact video output is never split: a part could not match the
+	 * recording. (Audio-only outputs may split, e.g. WAV at 4 GiB.) */
+	const bool may_split = cfg.split && cfg.split_mb > 0 && !(cfg.video && cfg.exact);
+	obs_data_set_int(os, "split_bytes", may_split ? cfg.split_mb * 1024 * 1024 : 0);
 	const std::string out_name = "proxy-generator output (" + x->label + ")";
 	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, out_name.c_str(), os, nullptr);
 	obs_data_release(os);
@@ -496,6 +502,12 @@ bool SyncSession::Prepare()
 	signals_connected = true;
 
 	frame_interval_ns = ::frame_interval_ns();
+
+	const char *main_id = obs_output_get_id(main_output);
+	main_drops_last_packet = main_id && strcmp(main_id, "mp4_output") == 0 &&
+				 obs_get_version() < MAKE_SEMANTIC_VERSION(33, 0, 0);
+	if (main_drops_last_packet)
+		obs_log(LOG_INFO, "[sync] main is OBS < 33 Hybrid MP4: its last packet per track is not written");
 
 	/* The frontend calls obs_output_start() right after this event returns;
 	 * start our outputs once that has happened. */
@@ -744,6 +756,18 @@ void SyncSession::ResolvePlanLocked(const char *why)
 		return;
 	cut_resolved = true;
 
+	int64_t audio_last = main_audio_last;
+	if (main_drops_last_packet) {
+		/* The packet that arrived last on each track is missing from the
+		 * main file (in decode order, so with B-frames it is not
+		 * necessarily the frame with the highest pts). */
+		if (main_kept_video > 0 && !main_tail_pts.empty()) {
+			main_tail_pts.pop_back();
+			main_kept_video--;
+		}
+		audio_last = main_audio_prev;
+	}
+
 	std::vector<int64_t> tail(main_tail_pts.begin(), main_tail_pts.end());
 	std::sort(tail.begin(), tail.end());
 	/* The oldest entries of a decode-order window may miss frames that were
@@ -762,11 +786,11 @@ void SyncSession::ResolvePlanLocked(const char *why)
 		std::lock_guard<std::mutex> lock(plan->mutex);
 		plan->video_count = main_kept_video;
 		plan->video_tail_pts = std::move(tail);
-		plan->audio_last_sys_dts = main_audio_last;
+		plan->audio_last_sys_dts = audio_last;
 		plan->resolved = true;
 	}
 	obs_log(LOG_INFO, "[sync] main cut resolved (%s): %lld frames, %lld tail frames off-grid, last audio dts %lld",
-		why, (long long)main_kept_video, (long long)holes, (long long)main_audio_last);
+		why, (long long)main_kept_video, (long long)holes, (long long)audio_last);
 }
 
 void SyncSession::OnMainPacket(obs_output_t *, struct encoder_packet *pkt, struct encoder_packet_time *, void *param)
@@ -793,6 +817,7 @@ void SyncSession::OnMainPacket(obs_output_t *, struct encoder_packet *pkt, struc
 		if (self->main_tail_pts.size() > MAIN_TAIL_CAP)
 			self->main_tail_pts.pop_front();
 	} else if (pkt->track_idx == 0 && pkt->sys_dts_usec > self->main_audio_last) {
+		self->main_audio_prev = self->main_audio_last;
 		self->main_audio_last = pkt->sys_dts_usec;
 	}
 }

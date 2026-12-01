@@ -421,13 +421,17 @@ void SettingsDialog::BuildEditor()
 	auto *split_row = new QWidget();
 	auto *sh = new QHBoxLayout(split_row);
 	sh->setContentsMargins(0, 0, 0, 0);
+	/* Splitting would break frame-exact matching, so it is locked then
+	 * (audio-only outputs have no such switch and may split). */
+	const bool split_locked = c.video && c.exact;
 	auto *split = new QCheckBox(T("Settings.Split"));
-	split->setChecked(c.split);
+	split->setChecked(c.split && !split_locked);
+	split->setEnabled(!split_locked);
 	auto *split_mb = new QSpinBox();
 	split_mb->setRange(16, 1024 * 1024);
 	split_mb->setSuffix(" MB");
 	split_mb->setValue((int)c.split_mb);
-	split_mb->setEnabled(c.split);
+	split_mb->setEnabled(c.split && !split_locked);
 	connect(split, &QCheckBox::toggled, this, [this, split_mb](bool on) {
 		Cur().split = on;
 		split_mb->setEnabled(on);
@@ -437,6 +441,17 @@ void SettingsDialog::BuildEditor()
 	sh->addWidget(split_mb);
 	sh->addStretch();
 	gf->addRow(T("Settings.SplitFile"), split_row);
+	if (split_locked) {
+		auto *note = new QLabel(T("Settings.SplitLocked"));
+		note->setWordWrap(true);
+		gf->addRow(QString(), note);
+	}
+	if (main.split) {
+		auto *warn = new QLabel(T("Settings.MainSplitWarning"));
+		warn->setStyleSheet("color: #e0a040;");
+		warn->setWordWrap(true);
+		gf->addRow(warn);
+	}
 
 	v->addWidget(general);
 	v->addWidget(BuildVideoGroup(c, fmt));

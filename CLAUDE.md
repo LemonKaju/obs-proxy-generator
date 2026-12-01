@@ -15,7 +15,7 @@ OBS の録画/配信の開始・停止に同期して、プロキシ動画や別
 | 系統 | 対象 OBS | 備考 |
 |---|---|---|
 | legacy-30 | 30.2.3 以降 | エンコーダーグループ API が無い可能性が高い → 別の同期方式が必要 |
-| legacy-32 | 32.1.2 / 32.2.2 | |
+| legacy-32 | 32.1.2 / 32.2.2 | current と同一バイナリ（31.1.1 SDK ビルド）。2026-12-01 に両版で検証済み |
 | current | 33.0 以降 | 開発機の OBS は 33.0.3 |
 
 SDK バージョンは `buildspec.json` の `dependencies.obs-studio.version` で切り替える（現在はテンプレート既定の 31.1.1）。
@@ -96,11 +96,23 @@ cmake --build --preset windows-x64
   末尾は「メイン音声の終端 = 最後に残したパケットの sys_dts + 1 パケット長」まで。PCM はサンプル単位で切る。
 - FLAC は OBS がエンコーダーを flush しないので STREAMINFO の総サンプル数が 0 のまま → 書き出し後に補完。
 - サイズ分割は ffmpeg-mux の CHANGE_FILE（OBS 本体の分割と同じ手順、2 つ目以降は `_part2` 等）。
+  映像ありで完全一致オンの出力は分割不可（UI で暗転、実行時も split_bytes=0）。音声のみ出力は分割可（WAV 4GB）。
+- OBS 本体の自動ファイル分割（詳細モード `AdvOut/RecSplitFile`）には非対応。分割位置はメインのキーフレームで
+  決まり、追加出力側に同じフレームでキーフレームを強制する API が無いため。追加出力は録画全体で 1 ファイルの
+  まま書き、UI に注意表示＋ログに警告を出す。なお分割モードの OBS は各ファイルの音声 dts を 0 起点に詰めるため、
+  録画本体の音声が AAC プライミング分（CoreAudio で 44ms）映像より遅れて書かれる（追加出力側は映像と一致）。
+- **OBS 32 系の Hybrid MP4 (mp4_output)**: mp4-mux の最終 flush が各トラックの最後のパケット（到着順）を
+  書かない（33.0 で修正）。メインが `mp4_output` かつ OBS < 33 のとき、CutPlan から映像の最後に届いたフレームと
+  音声の最後のパケットを除く（`main_drops_last_packet`）。
 - 配信同期: STREAMING_STARTING/STOPPED。保存名は録画と同じ書式で開始時刻から生成。
 
 ## テスト
 
 - `py -I tools/test/obs_harness.py --variant simple-mkv --runs 10 --codes --outputs proxy,720,wav,flac`
+  - `--obs .test/obs3212`（32.1.2）/ `.test/obs3222`（32.2.2）/ 既定 `.test/obs33` で版を切り替え。
+    展開元は `.test/dl` の公式ポータブル ZIP（GitHub 公開の SHA-256 と照合済み）。global.ini の LastVersion は
+    obs64.exe の版から自動設定。
+  - `--main-split` で OBS 本体の自動ファイル分割（詳細モード、15 分）をオンにした設定を作る。
   - `--outputs` はプリセット id の列。WAV はメイン音声の終端（パケットの pts+duration、DURATION タグは
     priming を含むので不可）と比べ 1.5ms 以内、FLAC はパケットが約 96ms なので 60ms 以内で合格。
   - `--ui-shot <png> [--ui-row N] [--ui-scroll px]` で設定画面だけ開いてスクリーンショット
@@ -125,6 +137,9 @@ cmake --build --preset windows-x64
 - 2026-12-01: FFmpeg AAC の VBR は見送り（OBS の ffmpeg_aac は bitrate しか受けない。自前実装は FFmpeg の
   構造体レイアウトに依存し、OBS のバージョンごとに壊れうる）。libfdk_aac も OBS 側が CBR 固定。
   libfdk の VBR はユーザー提供 DLL を実行時ロードする方式なら可能（未着手）。
+- 2026-12-01: 32 系向けは 33 版と同じ DLL を配布（SDK 31.1.1 でビルドしているため両方で読み込める。
+  プラグイン置き場 `%ProgramData%\obs-studio\plugins` も 32.1.2 から有効）。版差は実行時判定で吸収
+  （ffmpeg-mux の priming 引数: 32+、Hybrid MP4 の末尾: <33）。ZIP は対象版を名前に入れて別々に作る。
 - 2026-12-01: ツールメニュー名は Qt のニーモニック対策で `&&`（ToolsMenu キーのみ）。
 - 2026-12-01: 日本語 UI の英語由来の記号（括弧・スラッシュ等）は半角。
 - 2026-12-01: 設定画面のスクリーンショットは PrintWindow でダイアログ単体を描画する（画面コピーはユーザーの

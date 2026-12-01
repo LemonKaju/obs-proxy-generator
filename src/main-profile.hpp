@@ -16,6 +16,7 @@ struct MainProfileInfo {
 	std::string rec_dir;
 	std::string filename_format;
 	bool no_space = false;
+	bool split = false; // OBS's own automatic file splitting (advanced mode)
 };
 
 MainProfileInfo GetMainProfileInfo(SyncTarget target);

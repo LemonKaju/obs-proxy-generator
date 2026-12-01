@@ -31,6 +31,8 @@ MainProfileInfo GetMainProfileInfo(SyncTarget target)
 		const char *dir = config_get_string(cfg, "AdvOut", "RecFilePath");
 		info.rec_dir = dir ? dir : "";
 		info.no_space = config_get_bool(cfg, "AdvOut", "RecFileNameWithoutSpace");
+		info.split = target == SyncTarget::Recording && config_get_bool(cfg, "AdvOut", "RecSplitFile") &&
+			     !(rec_type && astrcmpi(rec_type, "FFmpeg") == 0);
 	} else {
 		const char *quality = config_get_string(cfg, "SimpleOutput", "RecQuality");
 		if (target == SyncTarget::Recording && quality && strcmp(quality, "Lossless") == 0)
