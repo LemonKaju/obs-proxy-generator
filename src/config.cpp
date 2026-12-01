@@ -383,19 +383,23 @@ const FormatInfo *FindFormat(const std::string &id)
 
 std::string PreferredAv1Encoder()
 {
-	/* Hardware first (NVIDIA > AMD > Intel), then software. OBS only
-	 * registers hardware encoders the machine can actually use. */
-	static const char *preferred[] = {
+	/* NVIDIA > AMD > Intel hardware, then SVT-AV1 as the lowest priority.
+	 * OBS only registers hardware encoders the machine can actually use.
+	 * AOM AV1 is never picked automatically (far too slow for real time). */
+	static const char *hardware[] = {
 		"obs_nvenc_av1_tex", "jim_av1_nvenc", "obs_nvenc_av1_soft", "ffmpeg_nvenc_av1", // NVIDIA
 		"av1_texture_amf",   "av1_fallback_amf", "av1_ffmpeg_amf",                     // AMD
 		"obs_qsv11_av1",     "obs_qsv11_av1_soft",                                     // Intel
-		"ffmpeg_svt_av1",    "ffmpeg_aom_av1",                                         // software
 	};
-	for (const char *id : preferred) {
-		if (EncoderRegistered(id) && !(obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED))
+	auto usable = [](const char *id) {
+		return EncoderRegistered(id) && !(obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED);
+	};
+	for (const char *id : hardware) {
+		if (usable(id))
 			return id;
 	}
-	/* anything else producing AV1, vendors in the same order */
+
+	/* other hardware AV1 encoders under ids we do not know yet, same vendor order */
 	std::string best;
 	int best_rank = 99;
 	const char *id = nullptr;
@@ -405,17 +409,20 @@ std::string PreferredAv1Encoder()
 			continue;
 		if (obs_get_encoder_caps(id) & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL))
 			continue;
-		std::string s = id;
-		int rank = s.find("nvenc") != std::string::npos ? 0
-			   : s.find("amf") != std::string::npos ? 1
-			   : s.find("qsv") != std::string::npos ? 2
-								 : 3;
+		const std::string s = id;
+		const int rank = s.find("nvenc") != std::string::npos ? 0
+				 : s.find("amf") != std::string::npos ? 1
+				 : s.find("qsv") != std::string::npos ? 2
+								       : 99;
 		if (rank < best_rank) {
 			best_rank = rank;
 			best = s;
 		}
 	}
-	return best;
+	if (!best.empty())
+		return best;
+
+	return usable("ffmpeg_svt_av1") ? "ffmpeg_svt_av1" : "";
 }
 
 std::string MainAudioCodec(SyncTarget target)

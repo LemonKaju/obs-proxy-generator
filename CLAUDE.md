@@ -85,7 +85,7 @@ cmake --build --preset windows-x64
   （`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）し、末尾を CutPlan で合わせる。
   オフ（540〜4K 既定）は B フレーム可、映像末尾は OBS の muxer と同じ「sys_dts < stop」で切る（開始は同期）。
 - フォーマット変更時は互換性のないエンコーダーをリセット（OBS 設定画面と同じ意図）。WebM は常に
-  AV1（NVIDIA > AMD > Intel > ソフト）+ Opus を自動選択。
+  AV1（NVIDIA > AMD > Intel > SVT-AV1。AOM は遅いので自動選択しない）+ Opus を自動選択。
 - 音声トラックの既定はプロファイルの `RecTracks`（プロキシ/カスタム/WAV/FLAC 追加時）。
 - AAC CBR の既定は 256kbps（Opus は 192）。上限は 6144bit×ch×rate/1024 を 32kbps 単位に切り下げ
   （48k 2ch=576、44.1k 2ch=512）。CoreAudio は自身が示す候補のみ。VBR 不可のエンコーダーでは自動で CBR。
