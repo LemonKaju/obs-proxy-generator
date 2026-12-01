@@ -29,6 +29,11 @@ struct OutputConfig {
 	bool split = false;
 	int64_t split_mb = 4095;
 
+	/* Frame-exact match with the recording (the tail is remapped to the
+	 * recording's frames; needs B-frames off). Otherwise B-frames may be
+	 * used and the tail is cut like OBS's own recording. */
+	bool exact = true;
+
 	/* video */
 	bool video = true;
 	std::string video_encoder = "same"; // "same" (= recording encoder) or an encoder id
@@ -47,7 +52,7 @@ struct OutputConfig {
 	std::string audio_codec = "aac";
 	std::string audio_encoder = "auto"; // "auto" or an encoder id
 	std::string audio_rate_control = "vbr"; // AAC only: vbr / cbr
-	int audio_bitrate = 192;                // kbps (CBR AAC, Opus)
+	int audio_bitrate = 256;                // kbps (CBR AAC, Opus)
 	int audio_vbr_quality = 127;            // VBR AAC (CoreAudio) 0..127
 	uint32_t audio_tracks = 1;              // bitmask of mixers
 
@@ -127,6 +132,16 @@ bool EncoderRegistered(const char *id);
 bool AacVbrAvailable();
 /* VBR AAC is used when the chosen AAC encoder is CoreAudio and VBR is available. */
 bool AacVbrUsable(const std::string &preferred_encoder);
+/* CBR bitrates (kbps) the AAC encoder accepts for the current audio format:
+ * CoreAudio's own list, otherwise 32-kbps steps up to the AAC-LC maximum
+ * (6144 bit/ch/frame: 576 at 48 kHz stereo, 512 at 44.1 kHz stereo). */
+std::vector<int> AacBitrateChoices(const char *encoder_id);
+/* Clamp/snap a bitrate to the choices above. */
+int SnapAacBitrate(const char *encoder_id, int kbps);
+/* Best AV1 encoder: NVIDIA, then AMD, then Intel hardware, then software. */
+std::string PreferredAv1Encoder();
+/* Codec of the recording's audio (track 1), "" if unknown. */
+std::string MainAudioCodec(SyncTarget target);
 
 /* Encoder setting helpers */
 void ApplyQuality(const char *encoder_id, obs_data_t *settings, int quality);

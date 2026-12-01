@@ -81,7 +81,14 @@ cmake --build --preset windows-x64
 
 - 設定は `obs_module_config_path("config.json")`。出力ごとに `preset` を持ち、ファイルに無い項目はそのプリセットの値で補う。
 - 映像エンコーダー設定はエンコーダー id ごとに保存。未編集なら「OBS 既定値 + 品質(CRF/CQP/ICQ のどれか)」。
-  B フレームは作成時に必ず無効化（`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）。
+- 出力ごとの `exact`（完全一致）: オン（プロキシ/カスタム既定）は B フレームを作成時に無効化
+  （`bf`=0、QSV は `bframes`=0、x264 は x264opts にも `bframes=0`）し、末尾を CutPlan で合わせる。
+  オフ（540〜4K 既定）は B フレーム可、映像末尾は OBS の muxer と同じ「sys_dts < stop」で切る（開始は同期）。
+- フォーマット変更時は互換性のないエンコーダーをリセット（OBS 設定画面と同じ意図）。WebM は常に
+  AV1（NVIDIA > AMD > Intel > ソフト）+ Opus を自動選択。
+- 音声トラックの既定はプロファイルの `RecTracks`（プロキシ/カスタム/WAV/FLAC 追加時）。
+- AAC CBR の既定は 256kbps（Opus は 192）。上限は 6144bit×ch×rate/1024 を 32kbps 単位に切り下げ
+  （48k 2ch=576、44.1k 2ch=512）。CoreAudio は自身が示す候補のみ。VBR 不可のエンコーダーでは自動で CBR。
 - 「録画設定と同じ」音声 = メイン出力の音声エンコーダーをそのまま共用（音声パケットが完全に同一）。
 - 音声のみの出力は何もしない「アンカー」映像エンコーダー（1 バイト/フレーム）をグループに入れ、
   libobs の音声ペアリングで開始サンプルを揃える。sync-mux は映像を書かず（has_video=0）、
@@ -114,6 +121,11 @@ cmake --build --preset windows-x64
   音声エンコーダーが「自動選択」/CoreAudio AAC かつ VBR のときに使う。CoreAudio が無い・他エンコーダー指定時は CBR 320kbps。
   ビルド対象 SDK (31.1) には get_priming_samples が無いので、プライミング (2112) は sync-mux が直接
   ffmpeg-mux に渡す（渡さないと OBS 32+ で映像尺が 44ms 伸びる）。CoreAudioToolbox は iTunes 同梱のものが開発機にある。
+- 2026-12-01: FFmpeg AAC の VBR は見送り（OBS の ffmpeg_aac は bitrate しか受けない。自前実装は FFmpeg の
+  構造体レイアウトに依存し、OBS のバージョンごとに壊れうる）。libfdk_aac も OBS 側が CBR 固定。
+  libfdk の VBR はユーザー提供 DLL を実行時ロードする方式なら可能（未着手）。
+- 2026-12-01: ツールメニュー名は Qt のニーモニック対策で `&&`（ToolsMenu キーのみ）。
+- 2026-12-01: 日本語 UI の英語由来の記号（括弧・スラッシュ等）は半角。
 - 2026-12-01: 設定画面のスクリーンショットは PrintWindow でダイアログ単体を描画する（画面コピーはユーザーの
   他ウィンドウが写り込むため禁止）。
 - 2026-12-01: プリセットの出現条件は「長い方」で判定（720=1280, 2K=1920, 2.5K=2560, 3K=2880, 5K=5120）。

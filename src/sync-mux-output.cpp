@@ -74,6 +74,7 @@ struct SyncMux {
 
 	/* settings */
 	bool audio_only = false;  // video packets (from the anchor encoder) are not written
+	bool exact = true;        // false: video cut like ffmpeg_muxer (B-frames possible)
 	uint64_t split_bytes = 0; // 0 = never split
 	std::string base_path;    // path without extension, for split parts
 	std::string ext;
@@ -97,6 +98,7 @@ struct SyncMux {
 	int64_t max_video_index = -1;
 	int64_t max_audio_sys_dts = INT64_MIN;
 	double max_audio_frame_usec = 0.0; // duration of that packet
+	int64_t max_video_sys_dts = INT64_MIN;
 	int64_t written_video = 0;
 };
 
@@ -522,6 +524,12 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			/* fallback: plain ffmpeg_muxer rule on our own stop time */
 			if (pkt.sys_dts_usec < m->stop_usec)
 				ok = write_unchanged(m, pkt);
+		} else if (pkt.type == OBS_ENCODER_VIDEO && !m->exact) {
+			/* same rule as the recording's own muxer */
+			if (pkt.sys_dts_usec < m->stop_usec)
+				ok = write_unchanged(m, pkt);
+			else
+				dropped_v++;
 		} else if (pkt.type == OBS_ENCODER_VIDEO) {
 			int64_t idx = pkt.pts - m->first_video_pts;
 			if (idx >= video_count) {
@@ -589,7 +597,8 @@ static bool ready_to_finalize(SyncMux *m)
 	if (!m->plan->resolved)
 		return false;
 	bool has_audio = obs_output_get_audio_encoder(m->output, 0) != nullptr;
-	bool video_ok = m->max_video_index >= m->plan->video_count - 1;
+	bool video_ok = m->exact ? m->max_video_index >= m->plan->video_count - 1
+				 : m->max_video_sys_dts >= m->stop_usec;
 	bool audio_ok = !has_audio || m->plan->audio_last_sys_dts == INT64_MIN ||
 			(double)m->max_audio_sys_dts + m->max_audio_frame_usec >=
 				(double)m->plan->audio_last_sys_dts + m->plan->audio_frame_usec;
@@ -652,6 +661,7 @@ static bool mux_start(void *data)
 	obs_data_t *settings = obs_output_get_settings(m->output);
 	std::string path = obs_data_get_string(settings, "path");
 	const bool audio_only = obs_data_get_bool(settings, "audio_only");
+	const bool exact = !obs_data_has_user_value(settings, "exact") || obs_data_get_bool(settings, "exact");
 	const uint64_t split_bytes = (uint64_t)obs_data_get_int(settings, "split_bytes");
 	obs_data_release(settings);
 
@@ -666,6 +676,7 @@ static bool mux_start(void *data)
 	std::lock_guard<std::mutex> lock(m->mutex);
 	m->path = path;
 	m->audio_only = audio_only;
+	m->exact = exact;
 	m->split_bytes = split_bytes;
 	{
 		size_t dot = path.find_last_of('.');
@@ -700,6 +711,7 @@ static bool mux_start(void *data)
 	m->max_video_index = -1;
 	m->max_audio_sys_dts = INT64_MIN;
 	m->max_audio_frame_usec = 0.0;
+	m->max_video_sys_dts = INT64_MIN;
 	m->written_video = 0;
 	release_held(m);
 
@@ -759,6 +771,8 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 					int64_t idx = pkt->pts - m->first_video_pts;
 					if (idx > m->max_video_index)
 						m->max_video_index = idx;
+					if (pkt->sys_dts_usec > m->max_video_sys_dts)
+						m->max_video_sys_dts = pkt->sys_dts_usec;
 				} else if (pkt->track_idx == 0 && pkt->sys_dts_usec > m->max_audio_sys_dts) {
 					m->max_audio_sys_dts = pkt->sys_dts_usec;
 					m->max_audio_frame_usec = audio_packet_info(m, *pkt).frame_usec;

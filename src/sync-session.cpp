@@ -284,9 +284,10 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 		x->format = resolve_format(cfg, main_format, obs_get_encoder_codec(id.c_str()));
 
 		obs_data_t *vs = cfg.GetVideoSettings(id.c_str());
-		/* No B-frames: the tail is matched to the main recording by
-		 * remapping pts, which needs dts == pts (see sync-mux-output). */
-		if (!DisableBFrames(id.c_str(), vs))
+		/* Frame-exact outputs: no B-frames. The tail is matched to the main
+		 * recording by remapping pts, which needs dts == pts (see
+		 * sync-mux-output). Other outputs keep the encoder's B-frames. */
+		if (cfg.exact && !DisableBFrames(id.c_str(), vs))
 			obs_log(LOG_WARNING, "[sync] %s: unknown encoder '%s', B-frames may break frame matching",
 				x->label.c_str(), id.c_str());
 		x->video_encoder = obs_video_encoder_create(id.c_str(), enc_name.c_str(), vs, nullptr);
@@ -300,8 +301,9 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 			obs_encoder_set_scaled_size(x->video_encoder, cx, cy);
 			obs_encoder_set_gpu_scale_type(x->video_encoder, ScaleTypeFromString(cfg.scale_filter));
 		}
-		obs_log(LOG_INFO, "[sync] %s: %ux%u -> %ux%u (%s), %s quality %d, %s", x->label.c_str(), base_cx,
-			base_cy, cx, cy, cfg.scale_filter.c_str(), id.c_str(), cfg.quality, x->format->id);
+		obs_log(LOG_INFO, "[sync] %s: %ux%u -> %ux%u (%s), %s quality %d, %s, %s", x->label.c_str(), base_cx,
+			base_cy, cx, cy, cfg.scale_filter.c_str(), id.c_str(), cfg.quality, x->format->id,
+			cfg.exact ? "frame-exact" : "B-frames allowed");
 	} else {
 		x->format = resolve_format(cfg, main_format, nullptr);
 		x->video_encoder = obs_video_encoder_create(ANCHOR_ENCODER_ID, enc_name.c_str(), nullptr, nullptr);
@@ -316,6 +318,7 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	obs_data_t *os = obs_data_create();
 	obs_data_set_string(os, "muxer_settings", x->format->muxer_settings);
 	obs_data_set_bool(os, "audio_only", !cfg.video);
+	obs_data_set_bool(os, "exact", cfg.exact || !cfg.video);
 	obs_data_set_int(os, "split_bytes", cfg.split && cfg.split_mb > 0 ? cfg.split_mb * 1024 * 1024 : 0);
 	const std::string out_name = "proxy-recorder output (" + x->label + ")";
 	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, out_name.c_str(), os, nullptr);
@@ -371,9 +374,10 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 		enc_id = COREAUDIO_VBR_ENCODER_ID;
 		obs_data_set_int(as, "vbr_quality", cfg.audio_vbr_quality);
 	} else if (!codec->lossless) {
+		/* CBR (also when VBR was asked for but this AAC encoder cannot do it) */
 		int bitrate = cfg.audio_bitrate;
-		if (codec_id == "aac" && cfg.audio_rate_control == "vbr")
-			bitrate = 320; // highest-quality CBR stand-in when VBR is not possible
+		if (codec_id == "aac")
+			bitrate = SnapAacBitrate(enc_id, bitrate);
 		obs_data_set_int(as, "bitrate", bitrate);
 	}
 

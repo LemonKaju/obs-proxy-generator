@@ -1,11 +1,16 @@
 #include "config.hpp"
 #include "coreaudio-aac.hpp"
+#include "main-profile.hpp"
+
+#include <obs-frontend-api.h>
+#include <util/config-file.h>
 
 #include <obs-module.h>
 #include <util/platform.h>
 
 #include <plugin-support.h>
 
+#include <cstdlib>
 #include <cstring>
 
 /* ------------------------------------------------------------------------- */
@@ -36,6 +41,7 @@ OutputConfig &OutputConfig::operator=(const OutputConfig &o)
 	suffix = o.suffix;
 	split = o.split;
 	split_mb = o.split_mb;
+	exact = o.exact;
 	video = o.video;
 	video_encoder = o.video_encoder;
 	quality = o.quality;
@@ -71,6 +77,7 @@ obs_data_t *OutputConfig::ToData() const
 	obs_data_set_string(d, "suffix", suffix.c_str());
 	obs_data_set_bool(d, "split", split);
 	obs_data_set_int(d, "split_mb", split_mb);
+	obs_data_set_bool(d, "exact", exact);
 	obs_data_set_bool(d, "video", video);
 	obs_data_set_string(d, "video_encoder", video_encoder.c_str());
 	obs_data_set_int(d, "quality", quality);
@@ -114,6 +121,7 @@ OutputConfig OutputConfig::FromData(obs_data_t *d)
 	c.suffix = str("suffix", def.suffix);
 	c.split = flag("split", def.split);
 	c.split_mb = num("split_mb", def.split_mb);
+	c.exact = flag("exact", def.exact);
 	c.video = flag("video", def.video);
 	c.video_encoder = str("video_encoder", def.video_encoder);
 	c.quality = (int)num("quality", def.quality);
@@ -272,6 +280,7 @@ static OutputConfig scaled_preset(const char *id, const char *text_key, int long
 	c.video = true;
 	c.video_encoder = "same";
 	c.quality = 15;
+	c.exact = false; // B-frames allowed: these are recordings in their own right
 	c.rescale = true;
 	c.long_side = long_side;
 	c.short_side = 0;
@@ -296,7 +305,7 @@ OutputConfig MakePreset(const std::string &id, uint32_t source_long_side)
 		c.audio = true;
 		c.audio_codec = id == "wav" ? "pcm_s16le" : "flac";
 		c.audio_encoder = "auto";
-		c.audio_tracks = 1;
+		c.audio_tracks = MainRecordingTracks();
 		c.split = id == "wav"; // WAV cannot exceed 4 GiB
 		c.split_mb = 4095;
 		return c;
@@ -331,8 +340,9 @@ OutputConfig MakePreset(const std::string &id, uint32_t source_long_side)
 	c.audio_codec = "aac";
 	c.audio_encoder = "auto";
 	c.audio_rate_control = "vbr";
-	c.audio_bitrate = 192;
-	c.audio_tracks = 1;
+	c.audio_bitrate = 256;
+	c.audio_tracks = MainRecordingTracks(); // follow the recording's tracks
+	c.exact = true;
 	return c;
 }
 
@@ -369,6 +379,66 @@ const FormatInfo *FindFormat(const std::string &id)
 			return &f;
 	}
 	return nullptr;
+}
+
+std::string PreferredAv1Encoder()
+{
+	/* Hardware first (NVIDIA > AMD > Intel), then software. OBS only
+	 * registers hardware encoders the machine can actually use. */
+	static const char *preferred[] = {
+		"obs_nvenc_av1_tex", "jim_av1_nvenc", "obs_nvenc_av1_soft", "ffmpeg_nvenc_av1", // NVIDIA
+		"av1_texture_amf",   "av1_fallback_amf", "av1_ffmpeg_amf",                     // AMD
+		"obs_qsv11_av1",     "obs_qsv11_av1_soft",                                     // Intel
+		"ffmpeg_svt_av1",    "ffmpeg_aom_av1",                                         // software
+	};
+	for (const char *id : preferred) {
+		if (EncoderRegistered(id) && !(obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED))
+			return id;
+	}
+	/* anything else producing AV1, vendors in the same order */
+	std::string best;
+	int best_rank = 99;
+	const char *id = nullptr;
+	for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
+		const char *codec = obs_get_encoder_codec(id);
+		if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO || !codec || strcmp(codec, "av1") != 0)
+			continue;
+		if (obs_get_encoder_caps(id) & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL))
+			continue;
+		std::string s = id;
+		int rank = s.find("nvenc") != std::string::npos ? 0
+			   : s.find("amf") != std::string::npos ? 1
+			   : s.find("qsv") != std::string::npos ? 2
+								 : 3;
+		if (rank < best_rank) {
+			best_rank = rank;
+			best = s;
+		}
+	}
+	return best;
+}
+
+std::string MainAudioCodec(SyncTarget target)
+{
+	/* Names the frontend gives its audio encoders (SimpleOutput.cpp /
+	 * AdvancedOutput.cpp). */
+	static const char *rec_names[] = {"simple_aac_recording", "simple_opus_recording", "simple_aac_recording0",
+					  "simple_opus_recording0", "adv_record_audio_0", "adv_record_audio_1"};
+	static const char *stream_names[] = {"simple_aac", "simple_opus", "adv_stream_aac", "adv_stream_audio"};
+	auto try_names = [](const char *const *names, size_t n) -> std::string {
+		for (size_t i = 0; i < n; i++) {
+			obs_encoder_t *e = obs_get_encoder_by_name(names[i]);
+			if (e) {
+				std::string codec = obs_encoder_get_codec(e);
+				obs_encoder_release(e);
+				return codec;
+			}
+		}
+		return "";
+	};
+	if (target == SyncTarget::Streaming)
+		return try_names(stream_names, sizeof(stream_names) / sizeof(*stream_names));
+	return try_names(rec_names, sizeof(rec_names) / sizeof(*rec_names));
 }
 
 std::string FormatFromObsRecFormat(const char *rec_format)
@@ -468,6 +538,51 @@ bool AacVbrAvailable()
 	/* CoreAudio AAC, libfdk_aac and FFmpeg AAC as shipped with OBS are all
 	 * hard-wired to CBR; VBR comes from our own CoreAudio encoder. */
 	return EncoderRegistered(COREAUDIO_VBR_ENCODER_ID);
+}
+
+std::vector<int> AacBitrateChoices(const char *encoder_id)
+{
+	struct obs_audio_info oai = {};
+	obs_get_audio_info(&oai);
+	const uint32_t rate = oai.samples_per_sec ? oai.samples_per_sec : 48000;
+	const uint32_t channels = get_audio_channels(oai.speakers) ? (uint32_t)get_audio_channels(oai.speakers) : 2;
+
+	std::vector<int> out;
+	if (encoder_id && strcmp(encoder_id, "CoreAudio_AAC") == 0) {
+		/* CoreAudio only takes the bitrates it lists for the sample rate. */
+		obs_properties_t *props = obs_get_encoder_properties(encoder_id);
+		if (props) {
+			obs_data_t *s = obs_encoder_defaults(encoder_id);
+			obs_data_set_int(s, "samplerate", rate);
+			obs_properties_apply_settings(props, s);
+			obs_property_t *p = obs_properties_get(props, "bitrate");
+			for (size_t i = 0; p && i < obs_property_list_item_count(p); i++) {
+				if (!obs_property_list_item_disabled(p, i))
+					out.push_back((int)obs_property_list_item_int(p, i));
+			}
+			obs_data_release(s);
+			obs_properties_destroy(props);
+		}
+		if (!out.empty())
+			return out;
+	}
+	const int max_kbps = (int)((6144ull * channels * rate / 1024 / 1000) / 32 * 32);
+	for (int kbps = 32; kbps <= max_kbps; kbps += 32)
+		out.push_back(kbps);
+	if (out.empty())
+		out.push_back(128);
+	return out;
+}
+
+int SnapAacBitrate(const char *encoder_id, int kbps)
+{
+	const std::vector<int> choices = AacBitrateChoices(encoder_id);
+	int best = choices.front();
+	for (int c : choices) {
+		if (std::abs(c - kbps) < std::abs(best - kbps) || (std::abs(c - kbps) == std::abs(best - kbps) && c > best))
+			best = c;
+	}
+	return best;
 }
 
 bool AacVbrUsable(const std::string &preferred_encoder)

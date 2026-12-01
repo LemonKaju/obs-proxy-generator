@@ -33,6 +33,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <set>
 
 #define T(key) QString::fromUtf8(obs_module_text(key))
 
@@ -72,6 +73,7 @@ private:
 	QWidget *BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt);
 	QWidget *BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt);
 	void AddPreset(const std::string &id);
+	void FitCodecsToFormat();
 	bool Validate(QString &message, int &row);
 	bool ApplyChanges();
 	void UpdateButtons();
@@ -355,6 +357,7 @@ void SettingsDialog::BuildEditor()
 	}
 	connect(format, &QComboBox::currentIndexChanged, this, [this, format](int) {
 		Cur().format = format->currentData().toString().toUtf8().constData();
+		FitCodecsToFormat();
 		ScheduleEditorRebuild();
 	});
 	gf->addRow(T("Settings.Format"), format);
@@ -433,6 +436,7 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 			cc.format = on ? "same" : "wav";
 		if (!on && cc.format == "same")
 			cc.format = "wav";
+		FitCodecsToFormat();
 		ScheduleEditorRebuild();
 	});
 	auto *f = new QFormLayout(group);
@@ -480,6 +484,15 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		warn->setWordWrap(true);
 		f->addRow(warn);
 	}
+
+	auto *exact = new QCheckBox(T("Settings.Exact"));
+	exact->setChecked(c.exact);
+	exact->setToolTip(T("Settings.ExactTip"));
+	connect(exact, &QCheckBox::toggled, this, [this](bool on) {
+		Cur().exact = on;
+		ScheduleEditorRebuild();
+	});
+	f->addRow(exact);
 
 	/* rescale */
 	auto *rescale = new QCheckBox(T("Settings.Rescale"));
@@ -530,14 +543,19 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 	if (!eff_id.empty() && EncoderRegistered(eff_id.c_str())) {
 		auto *props_box = new QGroupBox(T("Settings.EncoderSettings"));
 		auto *pv = new QVBoxLayout(props_box);
-		auto *note = new QLabel(T("Settings.BFramesNote"));
-		note->setWordWrap(true);
-		pv->addWidget(note);
+		if (c.exact) {
+			auto *note = new QLabel(T("Settings.BFramesNote"));
+			note->setWordWrap(true);
+			pv->addWidget(note);
+		}
 
 		obs_data_t *settings = c.GetVideoSettings(eff_id.c_str());
 		const std::string id_copy = eff_id;
+		std::set<std::string> hidden;
+		if (c.exact)
+			hidden = {"bf", "bframes"};
 		auto *view = new EncoderPropertiesView(
-			eff_id.c_str(), settings, {"bf", "bframes"},
+			eff_id.c_str(), settings, hidden,
 			[this, settings, id_copy] { Cur().SetVideoSettings(id_copy.c_str(), settings); }, props_box);
 		obs_data_release(settings);
 		pv->addWidget(view);
@@ -594,6 +612,8 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		cc.audio_encoder = "auto";
 		if (cc.audio_codec == "opus")
 			cc.audio_bitrate = 192;
+		else if (cc.audio_codec == "aac")
+			cc.audio_bitrate = 256;
 		ScheduleEditorRebuild();
 	});
 	f->addRow(T("Settings.AudioCodec"), codec);
@@ -621,8 +641,17 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 	}
 	enc->setCurrentIndex(std::max(0, enc->findData(utf8(c.audio_encoder))));
 	connect(enc, &QComboBox::currentIndexChanged, this, [this, enc](int) {
-		Cur().audio_encoder = enc->currentData().toString().toUtf8().constData();
-		ScheduleEditorRebuild(); // VBR availability depends on the encoder
+		OutputConfig &cc = Cur();
+		cc.audio_encoder = enc->currentData().toString().toUtf8().constData();
+		if (cc.audio_codec == "aac") {
+			/* VBR only exists for CoreAudio: switch to CBR automatically */
+			if (!AacVbrUsable(cc.audio_encoder))
+				cc.audio_rate_control = "cbr";
+			const AudioCodecInfo *aac = FindAudioCodec("aac");
+			const char *picked = aac ? PickAudioEncoder(*aac, cc.audio_encoder) : nullptr;
+			cc.audio_bitrate = SnapAacBitrate(picked, cc.audio_bitrate);
+		}
+		ScheduleEditorRebuild();
 	});
 	f->addRow(T("Settings.AudioEncoder"), enc);
 
@@ -630,17 +659,42 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		f->addRow(new QLabel(T("Settings.LosslessNote")));
 	} else {
 		const bool aac = c.audio_codec == "aac";
-		auto *bitrate = new QSpinBox();
-		bitrate->setRange(32, aac ? 512 : 510);
-		bitrate->setSingleStep(aac ? 32 : 8);
-		bitrate->setSuffix(" kbps");
-		bitrate->setValue(c.audio_bitrate);
-		connect(bitrate, &QSpinBox::valueChanged, this, [this](int kbps) { Cur().audio_bitrate = kbps; });
+		QWidget *bitrate = nullptr;
+		if (aac) {
+			const char *picked = PickAudioEncoder(*ac, c.audio_encoder);
+			auto *combo = new QComboBox();
+			for (int kbps : AacBitrateChoices(picked))
+				combo->addItem(QString("%1 kbps").arg(kbps), kbps);
+			const int snapped = SnapAacBitrate(picked, c.audio_bitrate);
+			c.audio_bitrate = snapped;
+			combo->setCurrentIndex(std::max(0, combo->findData(snapped)));
+			connect(combo, &QComboBox::currentIndexChanged, this,
+				[this, combo](int) { Cur().audio_bitrate = combo->currentData().toInt(); });
+			bitrate = combo;
+		} else {
+			auto *spin = new QSpinBox();
+			spin->setRange(6, 510);
+			spin->setSingleStep(8);
+			spin->setSuffix(" kbps");
+			spin->setValue(c.audio_bitrate);
+			connect(spin, &QSpinBox::valueChanged, this, [this](int kbps) { Cur().audio_bitrate = kbps; });
+			bitrate = spin;
+		}
 
 		if (aac) {
+			const bool vbr_ok = AacVbrUsable(c.audio_encoder);
+			if (!vbr_ok)
+				c.audio_rate_control = "cbr"; // VBR impossible with this encoder
 			auto *rc = new QComboBox();
 			rc->addItem(T("Settings.AacVbr"), "vbr");
 			rc->addItem("CBR", "cbr");
+			if (!vbr_ok) {
+				auto *model = rc->model();
+				model->setData(model->index(0, 0), 0, Qt::UserRole - 1); // disable VBR
+				rc->setItemData(0, T(AacVbrAvailable() ? "Settings.AacVbrNeedsCoreAudio"
+								      : "Settings.AacVbrUnavailable"),
+						Qt::ToolTipRole);
+			}
 			rc->setCurrentIndex(c.audio_rate_control == "cbr" ? 1 : 0);
 			connect(rc, &QComboBox::currentIndexChanged, this, [this, rc](int) {
 				Cur().audio_rate_control = rc->currentData().toString().toUtf8().constData();
@@ -648,24 +702,21 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 			});
 			f->addRow(T("Settings.RateControl"), rc);
 			if (c.audio_rate_control != "cbr") {
-				bitrate->setVisible(false);
-				if (AacVbrUsable(c.audio_encoder)) {
-					auto *q = new QSpinBox();
-					q->setRange(0, 127);
-					q->setValue(c.audio_vbr_quality);
-					q->setToolTip(T("Settings.VbrQualityTip"));
-					connect(q, &QSpinBox::valueChanged, this,
-						[this](int v) { Cur().audio_vbr_quality = v; });
-					f->addRow(T("Settings.VbrQuality"), q);
-				} else {
+				delete bitrate;
+				auto *q = new QSpinBox();
+				q->setRange(0, 127);
+				q->setValue(c.audio_vbr_quality);
+				q->setToolTip(T("Settings.VbrQualityTip"));
+				connect(q, &QSpinBox::valueChanged, this, [this](int v) { Cur().audio_vbr_quality = v; });
+				f->addRow(T("Settings.VbrQuality"), q);
+			} else {
+				f->addRow(T("Settings.Bitrate"), bitrate);
+				if (!vbr_ok) {
 					auto *note = new QLabel(T(AacVbrAvailable() ? "Settings.AacVbrNeedsCoreAudio"
 										    : "Settings.AacVbrUnavailable"));
-					note->setStyleSheet("color: #e0a040;");
 					note->setWordWrap(true);
 					f->addRow(note);
 				}
-			} else {
-				f->addRow(T("Settings.Bitrate"), bitrate);
 			}
 		} else {
 			f->addRow(T("Settings.Bitrate"), bitrate);
@@ -688,6 +739,68 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 	th->addStretch();
 	f->addRow(T("Settings.AudioTracks"), tracks);
 	return group;
+}
+
+/* When the container changes, keep only encoders it can hold (like OBS's own
+ * settings): WebM always gets AV1 (hardware preferred) + Opus; otherwise an
+ * incompatible choice goes back to "same as recording" when that fits, else
+ * to the first compatible one. */
+void SettingsDialog::FitCodecsToFormat()
+{
+	OutputConfig &c = Cur();
+	const MainProfileInfo main = GetMainProfileInfo(c.sync);
+	const FormatInfo *fmt = FindFormat(c.format == "same" ? main.format : c.format);
+	if (!fmt)
+		return;
+	const bool webm = strcmp(fmt->id, "webm") == 0;
+
+	if (c.video && !fmt->audio_only) {
+		const std::string main_id = MainVideoEncoderId(c.sync);
+		const std::string eff = c.video_encoder == "same" ? main_id : c.video_encoder;
+		const bool fits = !eff.empty() && FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(eff.c_str()));
+		if (webm) {
+			const std::string av1 = PreferredAv1Encoder();
+			if (!av1.empty())
+				c.video_encoder = av1;
+		} else if (!fits) {
+			if (!main_id.empty() && FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(main_id.c_str()))) {
+				c.video_encoder = "same";
+			} else {
+				const char *id = nullptr;
+				for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
+					if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO ||
+					    (obs_get_encoder_caps(id) &
+					     (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL)) ||
+					    !FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(id)))
+						continue;
+					c.video_encoder = id;
+					break;
+				}
+			}
+		}
+	}
+
+	if (c.audio) {
+		const std::string main_codec = MainAudioCodec(c.sync);
+		auto set_codec = [&c](const char *codec) {
+			c.audio_codec = codec;
+			c.audio_encoder = "auto";
+			c.audio_bitrate = strcmp(codec, "opus") == 0 ? 192 : 256;
+		};
+		if (webm) {
+			set_codec("opus");
+		} else {
+			const std::string eff = c.audio_codec == "same" ? main_codec : c.audio_codec;
+			if (!eff.empty() && !FormatSupportsAudioCodec(*fmt, eff.c_str())) {
+				if (c.audio_codec != "same" && !main_codec.empty() &&
+				    FormatSupportsAudioCodec(*fmt, main_codec.c_str())) {
+					c.audio_codec = "same";
+				} else {
+					set_codec(DefaultAudioCodecForFormat(*fmt));
+				}
+			}
+		}
+	}
 }
 
 /* ------------------------------------------------------------------------- */

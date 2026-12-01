@@ -56,6 +56,18 @@ std::string MainVideoEncoderId(SyncTarget target)
 	return id;
 }
 
+uint32_t MainRecordingTracks()
+{
+	config_t *cfg = obs_frontend_get_profile_config();
+	if (!cfg)
+		return 1;
+	const char *mode = config_get_string(cfg, "Output", "Mode");
+	const bool advanced = mode && astrcmpi(mode, "Advanced") == 0;
+	int64_t tracks = config_get_int(cfg, advanced ? "AdvOut" : "SimpleOutput", "RecTracks");
+	tracks &= (1 << MAX_AUDIO_MIXES) - 1;
+	return tracks ? (uint32_t)tracks : 1u;
+}
+
 void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy)
 {
 	cx = cy = 0;
