@@ -1,0 +1,67 @@
+# Builds the release ZIPs into dist/ from the current HEAD and the built DLLs:
+#   obs-proxy-generator-<ver>-<target>-source.zip
+#   obs-proxy-generator-<ver>-<target>-windows-x64.zip           (C:\ProgramData\obs-studio\plugins layout)
+#   obs-proxy-generator-<ver>-<target>-windows-x64-portable.zip  (portable OBS folder layout)
+# Build first: cmake --build --preset windows-x64 / windows-x64-obs30
+# Usage: pwsh -NoProfile -File tools/package/make-zips.ps1
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$version = (Get-Content -Raw (Join-Path $repo 'buildspec.json') | ConvertFrom-Json).version
+
+# target tag, title, supported versions, build folder of its DLL
+$targets = @(
+    @{ tag = 'obs33'; title = 'OBS 33 版'; req = 'OBS Studio 33.0 以降 (33.0.3 で動作確認)'; build = 'build_x64' },
+    @{ tag = 'obs32'; title = 'OBS 32 版'; req = 'OBS Studio 32.1.2 / 32.2.2 (両版で動作確認)'; build = 'build_x64' },
+    @{ tag = 'obs30'; title = 'OBS 30 版'; req = 'OBS Studio 30.2.3 以降の 30.x (30.2.3 で動作確認)'; build = 'build_x64_obs30' }
+)
+
+$templates = @{
+    normal   = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-normal.txt')
+    portable = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-portable.txt')
+}
+$utf8bom = New-Object Text.UTF8Encoding $true
+$dist = Join-Path $repo 'dist'
+New-Item -ItemType Directory -Force $dist | Out-Null
+$stageRoot = Join-Path ([IO.Path]::GetTempPath()) ("obs-proxy-generator-package-" + [guid]::NewGuid())
+
+Push-Location $repo
+try {
+    foreach ($t in $targets) {
+        $dll = Join-Path $repo "$($t.build)\RelWithDebInfo\obs-proxy-generator.dll"
+        if (-not (Test-Path $dll)) { throw "missing $dll (build $($t.build) first)" }
+        $name = "obs-proxy-generator-$version-$($t.tag)"
+
+        $src = Join-Path $dist "$name-source.zip"
+        if (Test-Path $src) { Remove-Item $src -Force }
+        git archive --format=zip --prefix="$name-source/" -o $src HEAD
+        if ($LASTEXITCODE) { throw 'git archive failed' }
+
+        foreach ($kind in 'normal', 'portable') {
+            $zipName = if ($kind -eq 'normal') { "$name-windows-x64" } else { "$name-windows-x64-portable" }
+            $stage = Join-Path $stageRoot $zipName
+            if ($kind -eq 'normal') {
+                $bin = Join-Path $stage 'obs-proxy-generator\bin\64bit'
+                $loc = Join-Path $stage 'obs-proxy-generator\data\locale'
+            } else {
+                $bin = Join-Path $stage 'obs-plugins\64bit'
+                $loc = Join-Path $stage 'data\obs-plugins\obs-proxy-generator\locale'
+            }
+            New-Item -ItemType Directory -Force $bin, $loc | Out-Null
+            Copy-Item $dll $bin
+            Copy-Item (Join-Path $repo 'data\locale\*.ini') $loc
+            Copy-Item (Join-Path $repo 'LICENSE') $stage
+            $txt = $templates[$kind].Replace('@TITLE@', $t.title).Replace('@REQ@', $t.req) -replace "`r?`n", "`r`n"
+            [IO.File]::WriteAllText((Join-Path $stage 'はじめにお読みください.txt'), $txt, $utf8bom)
+
+            $zip = Join-Path $dist "$zipName.zip"
+            if (Test-Path $zip) { Remove-Item $zip -Force }
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+            Write-Output ("{0}  ({1})" -f "$zipName.zip", $t.build)
+        }
+        Write-Output "$name-source.zip"
+    }
+} finally {
+    Pop-Location
+    if (Test-Path $stageRoot) { Remove-Item -Recurse -Force $stageRoot }
+}

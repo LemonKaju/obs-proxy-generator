@@ -1,0 +1,48 @@
+Video Proxy Generator 0.1.0 (@TITLE@ / Windows x64)
+====================================================
+
+OBS の録画 (または配信) の開始・停止に合わせて、動画編集ソフト用のプロキシ
+(録画と総フレーム数・尺が完全一致)、別解像度の録画、WAV / FLAC の録音を
+同時に書き出す OBS プラグインです。
+
+対応環境
+--------
+- Windows x64
+- @REQ@
+- AAC の VBR を使う場合は CoreAudio AAC (iTunes などに同梱) が必要です。
+  無い場合は CBR で記録します。
+
+導入
+----
+1. OBS を終了します。
+2. この ZIP 内の「obs-proxy-generator」フォルダを、フォルダごと次の場所に置きます。
+     C:\ProgramData\obs-studio\plugins\
+   置いた後は次の構成になります。
+     C:\ProgramData\obs-studio\plugins\obs-proxy-generator\bin\64bit\obs-proxy-generator.dll
+     C:\ProgramData\obs-studio\plugins\obs-proxy-generator\data\locale\ja-JP.ini (ほか)
+3. OBS を起動し、「ツール」→「Video Proxy Generator」で設定します。
+
+既定では「プロキシ作成」が 1 つ有効で、録画するたびに
+  <録画フォルダ>\Proxies\<録画名>_Proxy.<拡張子>
+が作られます。設定は次の場所に保存されます。
+  %APPDATA%\obs-studio\plugin_config\obs-proxy-generator\config.json
+
+アンインストール
+----------------
+OBS を終了し、C:\ProgramData\obs-studio\plugins\obs-proxy-generator を削除します。
+設定も消す場合は上記の plugin_config\obs-proxy-generator フォルダも削除します。
+
+既知の制限
+----------
+- エンコードが追いつかずフレーム落ちが起きると、録画と追加出力のフレームが
+  ずれることがあります。
+- 録画の一時停止には未対応です。
+- 簡易モードの「可逆圧縮」と、詳細モードの「カスタム出力 (FFmpeg)」には未対応です。
+- OBS の録画設定の「自動ファイル分割」には未対応です。有効な場合、追加出力は
+  分割されず録画全体で 1 ファイルになり、分割された各録画ファイルとは一致しません。
+- 「録画と総フレーム数・尺を完全一致させる」がオンの出力では、ファイル分割は使えません。
+- FLAC 録音は末尾が録画と最大約 48ms ずれます (FLAC のフレーム単位でしか切れないため)。
+
+ライセンス
+----------
+GPL-2.0 (同梱の LICENSE を参照)。ソースコードは別配布のソースコード ZIP にあります。
