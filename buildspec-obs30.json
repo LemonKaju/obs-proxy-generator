@@ -1,0 +1,39 @@
+{
+    "dependencies": {
+        "obs-studio": {
+            "version": "30.2.3",
+            "baseUrl": "https://github.com/obsproject/obs-studio/archive/refs/tags",
+            "label": "OBS sources",
+            "hashes": {
+                "windows-x64": "a75de0a777013ae5edca526e21b584176bf21606d4d5db23ba4b5a87cfde12e3"
+            }
+        },
+        "prebuilt": {
+            "version": "2024-05-08",
+            "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
+            "label": "Pre-Built obs-deps",
+            "hashes": {
+                "windows-x64": "773c87a0d173125ef2768aaca6f6de64a7d6053213cc9f7d3970a301152042d8"
+            }
+        },
+        "qt6": {
+            "version": "2024-05-08",
+            "baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
+            "label": "Pre-Built Qt6",
+            "hashes": {
+                "windows-x64": "8f459af5115ce081ae24b108712327e113893f250e14a902b1bd188b43873ed1"
+            }
+        }
+    },
+    "platformConfig": {
+        "macos": {
+            "bundleId": "io.github.lemonkaju.obs-proxy-generator"
+        }
+    },
+    "name": "obs-proxy-generator",
+    "displayName": "Video Proxy Generator",
+    "version": "0.1.0",
+    "author": "Lemon",
+    "website": "https://github.com/LemonKaju/obs-proxy-plugin",
+    "email": "1492310+LemonKaju@users.noreply.github.com"
+}

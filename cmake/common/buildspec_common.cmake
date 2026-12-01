@@ -52,9 +52,30 @@ function(_setup_obs_studio)
     set(_is_fresh --fresh)
   endif()
 
+  if(OS_WINDOWS AND _obs_version VERSION_LESS 31)
+    # OBS 30.x (legacy-30 build): its build scripts take the whole -A value as
+    # the architecture name, and would download prebuilt deps, Qt and CEF again
+    # into their own .deps. Pass a plain arch and let it use ours (passed via
+    # CMAKE_PREFIX_PATH); CEF is only needed by the browser plugin.
+    set(_obs_win_spec "${dependencies_dir}/${_obs_destination}/cmake/windows/buildspec.cmake")
+    if(EXISTS "${_obs_win_spec}")
+      file(READ "${_obs_win_spec}" _spec_text)
+      string(REPLACE "set(dependencies_list prebuilt qt6 cef)" "set(dependencies_list)" _spec_patched
+                     "${_spec_text}"
+      )
+      if(NOT _spec_patched STREQUAL _spec_text)
+        file(WRITE "${_obs_win_spec}" "${_spec_patched}")
+      endif()
+    endif()
+  endif()
+
   if(OS_WINDOWS)
     set(_cmake_generator "${CMAKE_GENERATOR}")
-    set(_cmake_arch "-A ${arch},version=${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+    if(_obs_version VERSION_LESS 31)
+      set(_cmake_arch "-A ${arch}")
+    else()
+      set(_cmake_arch "-A ${arch},version=${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+    endif()
     set(_cmake_extra "-DCMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION} -DCMAKE_ENABLE_SCRIPTING=OFF")
   elseif(OS_MACOS)
     set(_cmake_generator "Xcode")
@@ -118,7 +139,11 @@ endfunction()
 
 # _check_dependencies: Fetch and extract pre-built OBS build dependencies
 function(_check_dependencies)
-  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/buildspec.json" buildspec)
+  # PLUGIN_BUILDSPEC selects the SDK/deps set (e.g. buildspec-obs30.json for the OBS 30 build)
+  if(NOT PLUGIN_BUILDSPEC)
+    set(PLUGIN_BUILDSPEC buildspec.json)
+  endif()
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${PLUGIN_BUILDSPEC}" buildspec)
 
   string(JSON dependency_data GET ${buildspec} dependencies)
 

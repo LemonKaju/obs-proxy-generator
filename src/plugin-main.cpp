@@ -34,6 +34,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 void RegisterNullOutput();
 void RegisterGateEncoder();
 void RegisterAnchorEncoder();
+void RegisterObserverOutput();
 void OpenSettingsDialog();
 
 /* Accessed on the UI thread only. */
@@ -130,6 +131,7 @@ bool obs_module_load(void)
 	RegisterNullOutput();
 	RegisterGateEncoder();
 	RegisterAnchorEncoder();
+	RegisterObserverOutput();
 	RegisterSyncMuxOutput();
 	RegisterCoreAudioVbrEncoder();
 	GlobalConfig() = PluginConfig::Load();

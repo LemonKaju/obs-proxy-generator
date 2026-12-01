@@ -11,8 +11,9 @@ OBS の録画 (または配信) の開始・停止に合わせて、次のファ
 ## 対応環境
 
 - Windows x64
-- OBS Studio 33.0 以降 (33.0.3 で動作確認)、または 32.1.2 / 32.2.2
-  - バイナリは共通です。配布 ZIP は対象版ごとに名前を分けています (`-obs33-` / `-obs32-`)。
+- OBS Studio 33.0 以降 (33.0.3 で動作確認)、32.1.2 / 32.2.2、または 30.2.3 以降の 30.x
+  - 33 / 32 向けのバイナリは共通です。30 系向けは別のバイナリです (OBS 30 の SDK でビルド)。
+  - 配布 ZIP は対象版ごとに名前を分けています (`-obs33-` / `-obs32-` / `-obs30-`)。
 - AAC の VBR を使う場合は CoreAudio AAC (iTunes などに同梱) が必要です。無い場合は CBR で記録します。
 
 ## 導入
@@ -69,6 +70,15 @@ cmake --build --preset windows-x64
 ```
 
 出力は `build_x64/RelWithDebInfo/obs-proxy-generator.dll` です。
+
+OBS 30 系向けは OBS 30.2.3 の SDK でビルドします (依存ファイルは `.deps-obs30` に別途取得されます)。
+
+```
+cmake --preset windows-x64-obs30
+cmake --build --preset windows-x64-obs30
+```
+
+出力は `build_x64_obs30/RelWithDebInfo/obs-proxy-generator.dll` です。
 
 ## テスト
 

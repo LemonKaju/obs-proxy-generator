@@ -14,7 +14,7 @@ OBS の録画/配信の開始・停止に同期して、プロキシ動画や別
 
 | 系統 | 対象 OBS | 備考 |
 |---|---|---|
-| legacy-30 | 30.2.3 以降 | エンコーダーグループ API が無い可能性が高い → 別の同期方式が必要 |
+| legacy-30 | 30.2.3 以降（30.x） | 別 DLL（SDK 30.2.3 でビルド）。グループ API はあり、パケットコールバックが無いので観察出力で代替 |
 | legacy-32 | 32.1.2 / 32.2.2 | current と同一バイナリ（31.1.1 SDK ビルド）。2026-12-01 に両版で検証済み |
 | current | 33.0 以降 | 開発機の OBS は 33.0.3 |
 
@@ -29,6 +29,12 @@ cmake --build --preset windows-x64
 ```
 
 - 出力: `build_x64/RelWithDebInfo/obs-proxy-generator.dll`
+- OBS 30 系向け（legacy-30）: `cmake --preset windows-x64-obs30` / `cmake --build --preset windows-x64-obs30`
+  → `build_x64_obs30/RelWithDebInfo/obs-proxy-generator.dll`。`buildspec-obs30.json`（SDK 30.2.3、deps 2024-05-08）と
+  専用の依存フォルダ `.deps-obs30` を使う（`.deps` の 31.1.1 SDK を上書きしないため）。
+  - テンプレートの `_setup_obs_studio` は OBS < 31 のとき `-A x64`（version 付きだと OBS 30 が arch 名に含めて壊れる）、
+    かつ OBS 30 側の依存ダウンロード（prebuilt/Qt/CEF の再取得）を止めてこちらの deps を使わせる。
+  - OBS 30 の SDK は CMake 設定を `cmake/<name>/` に置くので、プリセットで `libobs_DIR` 等を指定。
 - OBS への配置（ユーザー単位）: `%ProgramData%\obs-studio\plugins\obs-proxy-generator\bin\64bit\` に dll、`...\data\` に `data/` の中身
 - 旧バージョン検証用 OBS はポータブル版を別フォルダに展開して使う（インストール済み 33.0.3 は触らない）
 
@@ -142,6 +148,10 @@ cmake --build --preset windows-x64
 - 2026-12-01: FFmpeg AAC の VBR は見送り（OBS の ffmpeg_aac は bitrate しか受けない。自前実装は FFmpeg の
   構造体レイアウトに依存し、OBS のバージョンごとに壊れうる）。libfdk_aac も OBS 側が CBR 固定。
   libfdk の VBR はユーザー提供 DLL を実行時ロードする方式なら可能（未着手）。
+- 2026-12-01: 30 系向け（legacy-30）は SDK 30.2.3 でビルドした別 DLL（OBS は自分より新しい SDK のプラグインを
+  読み込まない）。30.2.3 にもエンコーダーグループはあり開始同期は共通。パケットコールバック（31.0+）が無いため、
+  メイン出力と同じエンコーダーにつないだ観察専用出力（`obs_proxy_generator_observer`）を追加出力より先に開始し、
+  その interleave 済みパケット列で CutPlan を計算する（`#if LIBOBS_API_MAJOR_VER < 31`）。
 - 2026-12-01: 32 系向けは 33 版と同じ DLL を配布（SDK 31.1.1 でビルドしているため両方で読み込める。
   プラグイン置き場 `%ProgramData%\obs-studio\plugins` も 32.1.2 から有効）。版差は実行時判定で吸収
   （ffmpeg-mux の priming 引数: 32+、Hybrid MP4 の末尾: <33）。ZIP は対象版を名前に入れて別々に作る。

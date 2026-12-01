@@ -175,21 +175,23 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
     major, minor, patch = obs_version(obs_root)
     # LastVersion = MAKE_SEMANTIC_VERSION of the running OBS, so no
     # "what's new" / migration prompts appear.
-    write_ini(
-        cfg / "global.ini",
-        {"General": {"EnableAutoUpdates": "false", "InfoIncrement": -1, "Pre33.0Migrated": "true",
-                     "LastVersion": (major << 24) | (minor << 16) | patch}},
-    )
-    write_ini(
-        cfg / "user.ini",
-        {
-            "General": {"FirstRun": "true", "EnableAutoUpdates": "false"},
-            "Basic": {"Profile": "Test", "ProfileDir": "Test", "SceneCollection": "Test",
-                      "SceneCollectionFile": "Test.json", "ConfigOnNewProfile": "false"},
-            "BasicWindow": {"WarnBeforeStartingStream": "false", "WarnBeforeStoppingStream": "false",
-                            "WarnBeforeStoppingRecord": "false", "SysTrayEnabled": "false"},
-        },
-    )
+    user = {
+        "General": {"FirstRun": "true", "EnableAutoUpdates": "false"},
+        "Basic": {"Profile": "Test", "ProfileDir": "Test", "SceneCollection": "Test",
+                  "SceneCollectionFile": "Test.json", "ConfigOnNewProfile": "false"},
+        "BasicWindow": {"WarnBeforeStartingStream": "false", "WarnBeforeStoppingStream": "false",
+                        "WarnBeforeStoppingRecord": "false", "SysTrayEnabled": "false"},
+    }
+    general = {"EnableAutoUpdates": "false", "InfoIncrement": -1, "Pre33.0Migrated": "true",
+               "LastVersion": (major << 24) | (minor << 16) | patch}
+    if major < 31:
+        # OBS 30 keeps profile / window settings in global.ini (user.ini is 31+)
+        general["FirstRun"] = "true"
+        write_ini(cfg / "global.ini", {"General": general, "Basic": user["Basic"],
+                                       "BasicWindow": user["BasicWindow"]})
+    else:
+        write_ini(cfg / "global.ini", {"General": general})
+    write_ini(cfg / "user.ini", user)
     rec = str(rec_dir).replace("\\", "/")
     write_ini(
         cfg / "basic" / "profiles" / "Test" / "basic.ini",
@@ -220,8 +222,8 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
                               "outputs": [output_entry(o) for o in outputs]}))
 
 
-def deploy_plugin(obs_root: Path) -> None:
-    dll = REPO / "build_x64" / "RelWithDebInfo" / "obs-proxy-generator.dll"
+def deploy_plugin(obs_root: Path, build_dir: str = "build_x64") -> None:
+    dll = REPO / build_dir / "RelWithDebInfo" / "obs-proxy-generator.dll"
     dst = obs_root / "obs-plugins" / "64bit"
     dst.mkdir(parents=True, exist_ok=True)
     (dst / dll.name).write_bytes(dll.read_bytes())
@@ -476,6 +478,8 @@ def main() -> int:
                     help="only open the settings dialog (row --ui-row) and save a screenshot")
     ap.add_argument("--ui-row", type=int, default=0)
     ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
+    ap.add_argument("--build-dir", default="build_x64",
+                    help="build folder of the DLL to test (build_x64_obs30 for the OBS 30 build)")
     ap.add_argument("--rec-tracks", type=int, default=1, help="recording audio tracks (bitmask)")
     ap.add_argument("--main-split", action="store_true",
                     help="enable OBS's automatic file splitting (advanced mode)")
@@ -493,7 +497,7 @@ def main() -> int:
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
     configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks)
-    deploy_plugin(obs_root)
+    deploy_plugin(obs_root, args.build_dir)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
     if args.ui_shot:

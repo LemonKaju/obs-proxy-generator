@@ -89,10 +89,18 @@ private:
 
 	static void OnMainStopping(void *param, calldata_t *cd);
 	static void OnExtraStop(void *param, calldata_t *cd);
+	/* Every packet the main output's muxer receives, in its arrival order. */
+	static void HandleMainPacket(struct encoder_packet *pkt, void *param);
+#if LIBOBS_API_MAJOR_VER >= 31
 	static void OnMainPacket(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time,
 				 void *param);
 	static void OnExtraPacket(obs_output_t *output, struct encoder_packet *pkt,
 				  struct encoder_packet_time *pkt_time, void *param);
+#endif
+	/* OBS 30 has no output packet callbacks: an observer output on the main
+	 * output's own encoders receives the same interleaved packet stream. */
+	obs_output_t *observer = nullptr;
+	void StartObserver();
 
 	SyncTarget target = SyncTarget::Recording;
 	std::vector<OutputConfig> configs;

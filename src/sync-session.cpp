@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <bitset>
+#include <unordered_map>
 #include <functional>
 
 void ReapFinishedSessions();
@@ -158,6 +159,101 @@ void RegisterAnchorEncoder()
 	info.get_video_info = gate_video_info;
 	info.caps = OBS_ENCODER_CAP_INTERNAL;
 	obs_register_encoder(&info);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Observer output (OBS 30 builds): consumes the main output's encoders and   */
+/* forwards every interleaved packet, i.e. what the main muxer sees.         */
+
+static const char *OBSERVER_OUTPUT_ID = "obs_proxy_generator_observer";
+
+struct Observer {
+	obs_output_t *output = nullptr;
+	std::mutex mutex;
+	void (*fn)(struct encoder_packet *, void *) = nullptr;
+	void *param = nullptr;
+};
+
+static std::mutex observers_mutex;
+static std::unordered_map<obs_output_t *, Observer *> observers;
+
+static const char *observer_name(void *)
+{
+	return "Video Proxy Generator Observer";
+}
+
+static void *observer_create(obs_data_t *, obs_output_t *output)
+{
+	auto *o = new Observer();
+	o->output = output;
+	std::lock_guard<std::mutex> lock(observers_mutex);
+	observers[output] = o;
+	return o;
+}
+
+static void observer_destroy(void *data)
+{
+	auto *o = static_cast<Observer *>(data);
+	{
+		std::lock_guard<std::mutex> lock(observers_mutex);
+		observers.erase(o->output);
+	}
+	delete o;
+}
+
+static bool observer_start(void *data)
+{
+	auto *o = static_cast<Observer *>(data);
+	if (!obs_output_can_begin_data_capture(o->output, 0))
+		return false;
+	if (!obs_output_initialize_encoders(o->output, 0))
+		return false;
+	return obs_output_begin_data_capture(o->output, 0);
+}
+
+static void observer_stop(void *data, uint64_t)
+{
+	obs_output_end_data_capture(static_cast<Observer *>(data)->output);
+}
+
+static void observer_packet(void *data, struct encoder_packet *pkt)
+{
+	auto *o = static_cast<Observer *>(data);
+	if (!pkt)
+		return;
+	std::lock_guard<std::mutex> lock(o->mutex);
+	if (o->fn)
+		o->fn(pkt, o->param);
+}
+
+static void observer_set_target(obs_output_t *output, void (*fn)(struct encoder_packet *, void *), void *param)
+{
+	Observer *o = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(observers_mutex);
+		auto it = observers.find(output);
+		if (it != observers.end())
+			o = it->second;
+	}
+	if (!o)
+		return;
+	std::lock_guard<std::mutex> lock(o->mutex);
+	o->fn = fn;
+	o->param = param;
+}
+
+void RegisterObserverOutput()
+{
+	struct obs_output_info info = {};
+	info.id = OBSERVER_OUTPUT_ID;
+	info.flags = OBS_OUTPUT_AV | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK;
+	info.get_name = observer_name;
+	info.create = observer_create;
+	info.destroy = observer_destroy;
+	info.start = observer_start;
+	info.stop = observer_stop;
+	info.encoded_packet = observer_packet;
+	obs_register_output(&info);
 }
 
 void RegisterNullOutput()
@@ -539,7 +635,9 @@ bool SyncSession::Prepare()
 	}
 
 	signal_handler_connect(obs_output_get_signal_handler(main_output), "stopping", OnMainStopping, this);
+#if LIBOBS_API_MAJOR_VER >= 31
 	obs_output_add_packet_callback(main_output, OnMainPacket, this);
+#endif
 	signals_connected = true;
 
 	frame_interval_ns = ::frame_interval_ns();
@@ -648,6 +746,11 @@ void SyncSession::StartExtras()
 		plan->audio_frame_usec = rate ? (double)frames * 1000000.0 / rate : 0.0;
 	}
 
+#if LIBOBS_API_MAJOR_VER < 31
+	/* Before anything in the group starts: sees the main stream from frame 0. */
+	StartObserver();
+#endif
+
 	for (auto &x : extras) {
 		if (x->is_gate)
 			continue;
@@ -660,7 +763,9 @@ void SyncSession::StartExtras()
 		obs_data_release(s);
 
 		signal_handler_connect(obs_output_get_signal_handler(x->output), "stop", OnExtraStop, x.get());
+#if LIBOBS_API_MAJOR_VER >= 31
 		obs_output_add_packet_callback(x->output, OnExtraPacket, x.get());
+#endif
 
 		if (main_path.empty()) {
 			obs_log(LOG_WARNING, "[sync] no output directory; %s disabled", x->label.c_str());
@@ -834,7 +939,38 @@ void SyncSession::ResolvePlanLocked(const char *why)
 		why, (long long)main_kept_video, (long long)holes, (long long)audio_last);
 }
 
+void SyncSession::StartObserver()
+{
+	obs_encoder_t *venc = obs_output_get_video_encoder(main_output);
+	if (!venc) {
+		obs_log(LOG_ERROR, "[sync] observer: main output has no video encoder; tail cannot be matched");
+		return;
+	}
+	observer = obs_output_create(OBSERVER_OUTPUT_ID, "video-proxy-generator observer", nullptr, nullptr);
+	if (!observer)
+		return;
+	obs_output_set_video_encoder(observer, venc);
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		obs_encoder_t *a = obs_output_get_audio_encoder(main_output, i);
+		if (!a)
+			break;
+		obs_output_set_audio_encoder(observer, a, i);
+	}
+	observer_set_target(observer, HandleMainPacket, this);
+	if (obs_output_start(observer))
+		obs_log(LOG_INFO, "[sync] observer started on the main output's encoders");
+	else
+		obs_log(LOG_ERROR, "[sync] observer failed to start; tail cannot be matched");
+}
+
+#if LIBOBS_API_MAJOR_VER >= 31
 void SyncSession::OnMainPacket(obs_output_t *, struct encoder_packet *pkt, struct encoder_packet_time *, void *param)
+{
+	HandleMainPacket(pkt, param);
+}
+#endif
+
+void SyncSession::HandleMainPacket(struct encoder_packet *pkt, void *param)
 {
 	auto *self = static_cast<SyncSession *>(param);
 	TracePacket(self->main_trace_mutex, self->main_trace, pkt);
@@ -863,6 +999,7 @@ void SyncSession::OnMainPacket(obs_output_t *, struct encoder_packet *pkt, struc
 	}
 }
 
+#if LIBOBS_API_MAJOR_VER >= 31
 void SyncSession::OnExtraPacket(obs_output_t *, struct encoder_packet *pkt, struct encoder_packet_time *, void *param)
 {
 	auto *x = static_cast<ExtraOutput *>(param);
@@ -871,6 +1008,7 @@ void SyncSession::OnExtraPacket(obs_output_t *, struct encoder_packet *pkt, stru
 	 * frame tick in between, so the same cut applies. */
 	count_packet(pkt, x->first_video_dts, x->video_packets, x->stop_ns ? x->stop_ns->load() : 0);
 }
+#endif
 
 void SyncSession::ForceStopAndWait(uint64_t timeout_ns)
 {
@@ -902,6 +1040,10 @@ void SyncSession::OnMainStopped()
 	{
 		std::lock_guard<std::mutex> lock(main_mutex);
 		ResolvePlanLocked("main output stopped");
+	}
+	if (observer) {
+		observer_set_target(observer, nullptr, nullptr);
+		obs_output_force_stop(observer);
 	}
 	/* Our outputs finalize as soon as they have every packet the plan needs;
 	 * if their encoders stall, write what is there after a grace period. */
@@ -954,7 +1096,9 @@ void SyncSession::Teardown()
 	if (signals_connected && main_output) {
 		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "stopping", OnMainStopping,
 					  this);
+#if LIBOBS_API_MAJOR_VER >= 31
 		obs_output_remove_packet_callback(main_output, OnMainPacket, this);
+#endif
 		signals_connected = false;
 		LogSummary();
 	}
@@ -964,11 +1108,21 @@ void SyncSession::Teardown()
 		group = nullptr;
 	}
 
+	if (observer) {
+		observer_set_target(observer, nullptr, nullptr);
+		if (obs_output_active(observer))
+			obs_output_force_stop(observer);
+		obs_output_release(observer);
+		observer = nullptr;
+	}
+
 	for (auto &x : extras) {
 		if (x->output) {
 			signal_handler_disconnect(obs_output_get_signal_handler(x->output), "stop", OnExtraStop,
 						  x.get());
+#if LIBOBS_API_MAJOR_VER >= 31
 			obs_output_remove_packet_callback(x->output, OnExtraPacket, x.get());
+#endif
 			obs_output_release(x->output);
 			x->output = nullptr;
 		}
