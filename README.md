@@ -28,6 +28,13 @@ OBS の録画 (または配信) の開始・停止に合わせて、次のファ
 
 アンインストールは OBS を終了して `C:\ProgramData\obs-studio\plugins\obs-proxy-generator` を削除します。
 
+### ポータブル版 OBS の場合
+
+末尾が `-portable` のバイナリ ZIP を使い、中身 (`obs-plugins`・`data` フォルダ) をポータブル版 OBS のフォルダに
+上書きで展開します (`obs-plugins\64bit\obs-proxy-generator.dll` と `data\obs-plugins\obs-proxy-generator\locale\*.ini`)。
+ポータブル版 OBS は `C:\ProgramData\obs-studio\plugins` を読み込まないので、インストーラー版用と 2 重に動くことはありません。
+設定は `<OBS のフォルダ>\config\obs-studio\plugin_config\obs-proxy-generator\config.json` に保存されます。
+
 ## 主な機能
 
 - 出力ごとに、録画フォーマット (WebM 対応)、映像エンコーダーと詳細設定、リスケール、音声コーデック
