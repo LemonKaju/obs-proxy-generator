@@ -1,59 +1,65 @@
-# OBS Plugin Template
+# Video Proxy Generator (obs-proxy-generator)
 
-## Introduction
+OBS の録画 (または配信) の開始・停止に合わせて、次のファイルを同時に書き出す OBS プラグインです。
 
-The plugin template is meant to be used as a starting point for OBS Studio plugin development. It includes:
+- 動画編集ソフト用のプロキシ (録画と **総フレーム数・尺が完全一致**)
+- 別解像度の録画 (540 / 720 / 2K / 2.5K / 4K)
+- WAV / FLAC の録音
 
-* Boilerplate plugin source code
-* A CMake project file
-* GitHub Actions workflows and repository actions
+仕様は [docs/spec.md](docs/spec.md)、設計と検証結果は [CLAUDE.md](CLAUDE.md) にあります。
 
-## Supported Build Environments
+## 対応環境
 
-| Platform  | Tool   |
-|-----------|--------|
-| Windows   | Visual Studio 17 2022 |
-| macOS     | XCode 16.0 |
-| Windows, macOS  | CMake 3.30.5 |
-| Ubuntu 24.04 | CMake 3.28.3 |
-| Ubuntu 24.04 | `ninja-build` |
-| Ubuntu 24.04 | `pkg-config`
-| Ubuntu 24.04 | `build-essential` |
+- Windows x64
+- OBS Studio 33.0 以降 (33.0.3 で動作確認)
+- AAC の VBR を使う場合は CoreAudio AAC (iTunes などに同梱) が必要です。無い場合は CBR で記録します。
 
-## Quick Start
+## 導入
 
-An absolute bare-bones [Quick Start Guide](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) is available in the wiki.
+1. OBS を終了します。
+2. バイナリ ZIP 内の `obs-proxy-generator` フォルダを `C:\ProgramData\obs-studio\plugins\` に置きます。
+   - `C:\ProgramData\obs-studio\plugins\obs-proxy-generator\bin\64bit\obs-proxy-generator.dll`
+   - `C:\ProgramData\obs-studio\plugins\obs-proxy-generator\data\locale\*.ini`
+3. OBS を起動し、「ツール」→「Video Proxy Generator」で設定します。
 
-## Documentation
+既定では「プロキシ作成」が 1 つ有効で、録画するたびに `<録画フォルダ>\Proxies\<録画名>_Proxy.<拡張子>` ができます。
+設定は `%APPDATA%\obs-studio\plugin_config\obs-proxy-generator\config.json` に保存されます。
 
-All documentation can be found in the [Plugin Template Wiki](https://github.com/obsproject/obs-plugintemplate/wiki).
+アンインストールは OBS を終了して `C:\ProgramData\obs-studio\plugins\obs-proxy-generator` を削除します。
 
-Suggested reading to get up and running:
+## 主な機能
 
-* [Getting started](https://github.com/obsproject/obs-plugintemplate/wiki/Getting-Started)
-* [Build system requirements](https://github.com/obsproject/obs-plugintemplate/wiki/Build-System-Requirements)
-* [Build system options](https://github.com/obsproject/obs-plugintemplate/wiki/CMake-Build-System-Options)
+- 出力ごとに、録画フォーマット (WebM 対応)、映像エンコーダーと詳細設定、リスケール、音声コーデック
+  (AAC VBR/CBR、Opus、PCM、FLAC、ALAC)、音声トラック、保存先、ファイル分割を設定できます。
+- プリセット: プロキシ作成、WAV 録音 (4GB で分割)、FLAC 録音、540/720/2K/2.5K/4K 録画、カスタム。
+  解像度別の録画は、元の解像度が十分大きいときだけ選べます。
+- 「録画と総フレーム数・尺を完全一致させる」は全プリセットで既定オンです。オフにすると B フレームが
+  使えますが、末尾が録画と 1〜2 フレームずれることがあります。
+- 同期対象は出力ごとに「録画ボタン」か「配信ボタン」を選べます。
 
-## GitHub Actions & CI
+## 既知の制限
 
-Default GitHub Actions workflows are available for the following repository actions:
+- エンコードが追いつかずフレーム落ちが起きると、録画と追加出力のフレームがずれることがあります。
+- 録画の一時停止には未対応です。
+- 簡易モードの「可逆圧縮」と、詳細モードの「カスタム出力 (FFmpeg)」には未対応です。
+- FLAC 録音は FLAC のフレーム単位 (約 96ms) でしか切れないため、末尾が録画と最大約 48ms ずれます。
 
-* `push`: Run for commits or tags pushed to `master` or `main` branches.
-* `pr-pull`: Run when a Pull Request has been pushed or synchronized.
-* `dispatch`: Run when triggered by the workflow dispatch in GitHub's user interface.
-* `build-project`: Builds the actual project and is triggered by other workflows.
-* `check-format`: Checks CMake and plugin source code formatting and is triggered by other workflows.
+## ビルド
 
-The workflows make use of GitHub repository actions (contained in `.github/actions`) and build scripts (contained in `.github/scripts`) which are not needed for local development, but might need to be adjusted if additional/different steps are required to build the plugin.
+Visual Studio 2022 と CMake 3.28 以降が必要です。依存ファイル (OBS SDK 31.1.1 ほか) は初回の構成時に自動で取得されます。
 
-### Retrieving build artifacts
+```
+cmake --preset windows-x64
+cmake --build --preset windows-x64
+```
 
-Successful builds on GitHub Actions will produce build artifacts that can be downloaded for testing. These artifacts are commonly simple archives and will not contain package installers or installation programs.
+出力は `build_x64/RelWithDebInfo/obs-proxy-generator.dll` です。
 
-### Building a Release
+## テスト
 
-To create a release, an appropriately named tag needs to be pushed to the `main`/`master` branch using semantic versioning (e.g., `12.3.4`, `23.4.5-beta2`). A draft release will be created on the associated repository with generated installer packages or installation programs attached as release artifacts.
+`tools/test/obs_harness.py` が、ポータブルコピーした OBS を obs-websocket で操作して録画を繰り返し、
+ffprobe で録画と追加出力の総フレーム数・尺・音声を比較します (使い方は CLAUDE.md の「テスト」)。
 
-## Signing and Notarizing on macOS
+## ライセンス
 
-Basic concepts of codesigning and notarization on macOS are explained in the correspodning [Wiki article](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS) which has a specific section for the [GitHub Actions setup](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS#setting-up-code-signing-for-github-actions).
+GPL-2.0 ([LICENSE](LICENSE))。OBS Studio と obsproject/obs-plugintemplate のコードを含みます。
