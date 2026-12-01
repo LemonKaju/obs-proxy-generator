@@ -33,11 +33,11 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "io.github.lemonkaju.obs-proxy-recorder"
+            "bundleId": "io.github.lemonkaju.obs-proxy-generator"
         }
     },
-    "name": "obs-proxy-recorder",
-    "displayName": "Proxy & Sync Recorder for OBS",
+    "name": "obs-proxy-generator",
+    "displayName": "Video Proxy Generator",
     "version": "0.1.0",
     "author": "Lemon",
     "website": "https://github.com/LemonKaju/obs-proxy-plugin",

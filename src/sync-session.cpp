@@ -25,11 +25,11 @@ void ReapFinishedSessions();
 /* Null output: keeps an encoder running (and its encoder group satisfied)    */
 /* when the real output could not be started.                                 */
 
-static const char *NULL_OUTPUT_ID = "obs_proxy_recorder_null_output";
+static const char *NULL_OUTPUT_ID = "obs_proxy_generator_null_output";
 
 static const char *null_output_name(void *)
 {
-	return "Proxy Recorder Null Output";
+	return "Video Proxy Generator Null Output";
 }
 
 static void *null_output_create(obs_data_t *, obs_output_t *output)
@@ -68,11 +68,11 @@ static void null_output_packet(void *, struct encoder_packet *) {}
 /* mix has been active for a few frames - only the gate itself can lose that  */
 /* race, which is harmless.                                                   */
 
-static const char *GATE_ENCODER_ID = "obs_proxy_recorder_gate";
+static const char *GATE_ENCODER_ID = "obs_proxy_generator_gate";
 
 static const char *gate_name(void *)
 {
-	return "Proxy Recorder Sync Gate";
+	return "Video Proxy Generator Sync Gate";
 }
 
 static void *gate_create(obs_data_t *, obs_encoder_t *encoder)
@@ -116,12 +116,12 @@ void RegisterGateEncoder()
 /* interleaving and the sync muxer's frame counting work; the sync muxer      */
 /* never writes them.                                                         */
 
-static const char *ANCHOR_ENCODER_ID = "obs_proxy_recorder_anchor";
+static const char *ANCHOR_ENCODER_ID = "obs_proxy_generator_anchor";
 static uint8_t anchor_byte = 0;
 
 static const char *anchor_name(void *)
 {
-	return "Proxy Recorder Audio Anchor";
+	return "Video Proxy Generator Audio Anchor";
 }
 
 static bool anchor_encode(void *, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
@@ -272,7 +272,7 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	x->label = cfg.name.empty() ? cfg.preset : cfg.name;
 	x->cfg = cfg;
 	x->stop_ns = &stop_called_ns;
-	const std::string enc_name = "proxy-recorder video (" + x->label + ")";
+	const std::string enc_name = "proxy-generator video (" + x->label + ")";
 
 	if (cfg.video) {
 		std::string id = cfg.video_encoder == "same" ? obs_encoder_get_id(main_video_encoder) : cfg.video_encoder;
@@ -320,7 +320,7 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	obs_data_set_bool(os, "audio_only", !cfg.video);
 	obs_data_set_bool(os, "exact", cfg.exact || !cfg.video);
 	obs_data_set_int(os, "split_bytes", cfg.split && cfg.split_mb > 0 ? cfg.split_mb * 1024 * 1024 : 0);
-	const std::string out_name = "proxy-recorder output (" + x->label + ")";
+	const std::string out_name = "proxy-generator output (" + x->label + ")";
 	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, out_name.c_str(), os, nullptr);
 	obs_data_release(os);
 	if (!x->output)
@@ -385,7 +385,7 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
 		if (!(cfg.audio_tracks & (1u << mix)))
 			continue;
-		const std::string name = "proxy-recorder audio (" + x.label + ") " + std::to_string(mix + 1);
+		const std::string name = "proxy-generator audio (" + x.label + ") " + std::to_string(mix + 1);
 		obs_encoder_t *a = obs_audio_encoder_create(enc_id, name.c_str(), as, mix, nullptr);
 		if (!a) {
 			obs_log(LOG_ERROR, "[sync] %s: failed to create %s", x.label.c_str(), enc_id);
@@ -508,7 +508,7 @@ bool SyncSession::CreateGate()
 	auto g = std::make_unique<ExtraOutput>();
 	g->label = "Gate";
 	g->is_gate = true;
-	g->video_encoder = obs_video_encoder_create(GATE_ENCODER_ID, "proxy-recorder sync gate", nullptr, nullptr);
+	g->video_encoder = obs_video_encoder_create(GATE_ENCODER_ID, "proxy-generator sync gate", nullptr, nullptr);
 	if (!g->video_encoder)
 		return false;
 	/* Tiny GPU-scaled mix of its own: the per-frame download is negligible
@@ -520,7 +520,7 @@ bool SyncSession::CreateGate()
 		obs_encoder_release(g->video_encoder);
 		return false;
 	}
-	g->output = obs_output_create(NULL_OUTPUT_ID, "proxy-recorder sync gate output", nullptr, nullptr);
+	g->output = obs_output_create(NULL_OUTPUT_ID, "proxy-generator sync gate output", nullptr, nullptr);
 	obs_output_set_video_encoder(g->output, g->video_encoder);
 	extras.push_back(std::move(g));
 	return true;
@@ -636,7 +636,7 @@ void SyncSession::StartExtras()
 void SyncSession::StartNullFallback(ExtraOutput &x)
 {
 	if (!x.null_output) {
-		x.null_output = obs_output_create(NULL_OUTPUT_ID, "proxy-recorder null output", nullptr, nullptr);
+		x.null_output = obs_output_create(NULL_OUTPUT_ID, "proxy-generator null output", nullptr, nullptr);
 		obs_output_set_video_encoder(x.null_output, x.video_encoder);
 		signal_handler_connect(obs_output_get_signal_handler(x.null_output), "stop", OnExtraStop, &x);
 	}

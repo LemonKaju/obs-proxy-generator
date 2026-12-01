@@ -32,7 +32,7 @@
 #define FFMPEG_MUX "obs-ffmpeg-mux"
 #endif
 
-const char *SYNC_MUX_OUTPUT_ID = "obs_proxy_recorder_sync_mux";
+const char *SYNC_MUX_OUTPUT_ID = "obs_proxy_generator_sync_mux";
 
 /* Wire format shared with obs-ffmpeg-mux (plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.h),
  * unchanged from OBS 30.2 to 33.0. */
@@ -610,7 +610,7 @@ static bool ready_to_finalize(SyncMux *m)
 
 static const char *mux_name(void *)
 {
-	return "Proxy Recorder Sync Muxer";
+	return "Video Proxy Generator Sync Muxer";
 }
 
 /* obs_output_get_type_data() returns the per-type pointer, not the instance

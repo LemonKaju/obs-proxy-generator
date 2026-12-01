@@ -1,4 +1,4 @@
-"""Headless frame-sync test harness for obs-proxy-recorder.
+"""Headless frame-sync test harness for obs-proxy-generator.
 
 Drives a *portable* OBS copy through obs-websocket (stdlib-only client),
 records several clips of random length, and checks with ffprobe that each
@@ -186,21 +186,21 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
                               "server_enabled": True, "server_password": password,
                               "server_port": PORT}))
     # Plugin outputs: only the preset id; the plugin fills in the preset's values.
-    pc = cfg / "plugin_config" / "obs-proxy-recorder" / "config.json"
+    pc = cfg / "plugin_config" / "obs-proxy-generator" / "config.json"
     pc.parent.mkdir(parents=True, exist_ok=True)
     pc.write_text(json.dumps({"version": 1, "enabled": True,
                               "outputs": [{"preset": o, "name": o} for o in outputs]}))
 
 
 def deploy_plugin(obs_root: Path) -> None:
-    dll = REPO / "build_x64" / "RelWithDebInfo" / "obs-proxy-recorder.dll"
+    dll = REPO / "build_x64" / "RelWithDebInfo" / "obs-proxy-generator.dll"
     dst = obs_root / "obs-plugins" / "64bit"
     dst.mkdir(parents=True, exist_ok=True)
     (dst / dll.name).write_bytes(dll.read_bytes())
     pdb = dll.with_suffix(".pdb")
     if pdb.exists():
         (dst / pdb.name).write_bytes(pdb.read_bytes())
-    data_dst = obs_root / "data" / "obs-plugins" / "obs-proxy-recorder" / "locale"
+    data_dst = obs_root / "data" / "obs-plugins" / "obs-proxy-generator" / "locale"
     data_dst.mkdir(parents=True, exist_ok=True)
     for f in (REPO / "data" / "locale").glob("*.ini"):
         (data_dst / f.name).write_bytes(f.read_bytes())
@@ -357,7 +357,7 @@ def wait_file_stable_audio(path: str, timeout: float = 30) -> bool:
 
 def ui_shot(exe: Path, png: str, row: int, scroll: int = 0) -> int:
     """Start OBS with the settings dialog open and screenshot that window."""
-    env = dict(os.environ, OBS_PROXY_RECORDER_OPEN_SETTINGS=str(row), OBS_PROXY_RECORDER_SCROLL=str(scroll))
+    env = dict(os.environ, OBS_PROXY_GENERATOR_OPEN_SETTINGS=str(row), OBS_PROXY_GENERATOR_SCROLL=str(scroll))
     proc = subprocess.Popen(
         [str(exe), "--portable", "--multi", "--disable-shutdown-check", "--disable-updater",
          "--disable-missing-files-check"],

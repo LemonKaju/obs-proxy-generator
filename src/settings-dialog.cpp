@@ -1,5 +1,5 @@
 /*
- * Tools > Proxy & Sync Recorder: list of extra outputs + editor.
+ * Tools > Video Proxy Generator: list of extra outputs + editor.
  */
 
 #include "config.hpp"
@@ -234,7 +234,7 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent), work(GlobalCo
 
 	FillList();
 	int row = work.outputs.empty() ? -1 : 0;
-	if (const char *env = getenv("OBS_PROXY_RECORDER_OPEN_SETTINGS")) {
+	if (const char *env = getenv("OBS_PROXY_GENERATOR_OPEN_SETTINGS")) {
 		int r = atoi(env);
 		if (r >= 0 && r < (int)work.outputs.size())
 			row = r;
@@ -445,7 +445,7 @@ void SettingsDialog::BuildEditor()
 
 	scroll->setWidget(page);
 	int pos = scroll_pos;
-	if (const char *env = getenv("OBS_PROXY_RECORDER_SCROLL")) // test hook
+	if (const char *env = getenv("OBS_PROXY_GENERATOR_SCROLL")) // test hook
 		pos = atoi(env);
 	if (scroll->verticalScrollBar())
 		QTimer::singleShot(0, this, [this, pos] { scroll->verticalScrollBar()->setValue(pos); });
@@ -896,6 +896,6 @@ void OpenSettingsDialog()
 	}
 	auto *main = static_cast<QWidget *>(obs_frontend_get_main_window());
 	dialog = new SettingsDialog(main);
-	blog(LOG_INFO, "[obs-proxy-recorder] settings dialog opened");
+	blog(LOG_INFO, "[obs-proxy-generator] settings dialog opened");
 	dialog->show();
 }

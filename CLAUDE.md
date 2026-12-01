@@ -1,4 +1,4 @@
-# OBS Proxy & Sync Recorder
+# OBS Video Proxy Generator
 
 OBS の録画/配信の開始・停止に同期して、プロキシ動画や別解像度録画、WAV/FLAC 録音を同時に書き出す OBS プラグイン。
 仕様の原本は [docs/spec.md](docs/spec.md)。仕様で迷ったらまずそこを読み、書かれていない判断は「判断メモ」に追記する。
@@ -28,8 +28,8 @@ cmake --preset windows-x64
 cmake --build --preset windows-x64
 ```
 
-- 出力: `build_x64/RelWithDebInfo/obs-proxy-recorder.dll`
-- OBS への配置（ユーザー単位）: `%ProgramData%\obs-studio\plugins\obs-proxy-recorder\bin\64bit\` に dll、`...\data\` に `data/` の中身
+- 出力: `build_x64/RelWithDebInfo/obs-proxy-generator.dll`
+- OBS への配置（ユーザー単位）: `%ProgramData%\obs-studio\plugins\obs-proxy-generator\bin\64bit\` に dll、`...\data\` に `data/` の中身
 - 旧バージョン検証用 OBS はポータブル版を別フォルダに展開して使う（インストール済み 33.0.3 は触らない）
 
 ## 構成方針
@@ -103,7 +103,7 @@ cmake --build --preset windows-x64
   - `--outputs` はプリセット id の列。WAV はメイン音声の終端（パケットの pts+duration、DURATION タグは
     priming を含むので不可）と比べ 1.5ms 以内、FLAC はパケットが約 96ms なので 60ms 以内で合格。
   - `--ui-shot <png> [--ui-row N] [--ui-scroll px]` で設定画面だけ開いてスクリーンショット
-    （環境変数 `OBS_PROXY_RECORDER_OPEN_SETTINGS` / `OBS_PROXY_RECORDER_SCROLL` によるテスト用フック）。
+    （環境変数 `OBS_PROXY_GENERATOR_OPEN_SETTINGS` / `OBS_PROXY_GENERATOR_SCROLL` によるテスト用フック）。
   - `.test/obs33` に OBS をポータブルコピーして使う（ユーザーの OBS 設定に触れない）。obs-websocket は
     ポータブル側の設定でのみ有効化（ポート 4466、ランダムパスワード）。
   - テスト映像はフレーム番号を 16 本の白黒ストライプで描いたもの。先頭/末尾フレームの番号を両ファイルで比較する。
@@ -117,7 +117,7 @@ cmake --build --preset windows-x64
 ## 判断メモ
 
 - 2026-12-01: AAC の VBR は OBS 同梱エンコーダーが全て CBR 固定のため、自前の CoreAudio エンコーダー
-  (`src/coreaudio-aac.cpp`, id `obs_proxy_recorder_aac_vbr`, INTERNAL) を実装。AAC-LC、VBR 品質 0〜127（既定 127）。
+  (`src/coreaudio-aac.cpp`, id `obs_proxy_generator_aac_vbr`, INTERNAL) を実装。AAC-LC、VBR 品質 0〜127（既定 127）。
   音声エンコーダーが「自動選択」/CoreAudio AAC かつ VBR のときに使う。CoreAudio が無い・他エンコーダー指定時は CBR 320kbps。
   ビルド対象 SDK (31.1) には get_priming_samples が無いので、プライミング (2112) は sync-mux が直接
   ffmpeg-mux に渡す（渡さないと OBS 32+ で映像尺が 44ms 伸びる）。CoreAudioToolbox は iTunes 同梱のものが開発機にある。
@@ -133,5 +133,5 @@ cmake --build --preset windows-x64
 - 2026-12-01: リスケールは拡大しない。「リスケールする」チェック（OBS 同様）を設け、オンのときのみ両方自動を禁止。
 - 2026-12-01: 既存ファイルとぶつかる保存名は上書きせず ` (2)` を付ける。WAV 分割の 2 つ目以降は `_part2`。
 
-- 2026-12-01: プラグイン名 `obs-proxy-recorder`、表示名 "Proxy & Sync Recorder for OBS"。website はメールのドメインから仮置き。
+- 2026-12-01: プラグイン名は当初 `obs-proxy-recorder` / "Proxy & Sync Recorder for OBS"。OBS 33 版完成時に `obs-proxy-generator` / "Video Proxy Generator" へ改名（DLL・plugins フォルダ・plugin_config フォルダ・内部 ID・テスト用環境変数 `OBS_PROXY_GENERATOR_*` も同名に統一）。website はメールのドメインから仮置き。
 - 2026-12-01: テンプレート (obsproject/obs-plugintemplate) を取り込み、リモート名は `upstream`。

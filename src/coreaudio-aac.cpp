@@ -22,7 +22,7 @@
 #include <windows.h>
 #include <ShlObj.h>
 
-const char *COREAUDIO_VBR_ENCODER_ID = "obs_proxy_recorder_aac_vbr";
+const char *COREAUDIO_VBR_ENCODER_ID = "obs_proxy_generator_aac_vbr";
 
 /* ------------------------------------------------------------------------- */
 /* Minimal CoreAudio declarations (see OBS's windows-imports.h)              */
@@ -462,7 +462,7 @@ bool RegisterCoreAudioVbrEncoder()
 }
 
 #else
-const char *COREAUDIO_VBR_ENCODER_ID = "obs_proxy_recorder_aac_vbr";
+const char *COREAUDIO_VBR_ENCODER_ID = "obs_proxy_generator_aac_vbr";
 bool RegisterCoreAudioVbrEncoder()
 {
 	return false;
