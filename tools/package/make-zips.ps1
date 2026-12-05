@@ -1,5 +1,5 @@
 # Builds the release ZIPs into dist/ from the current HEAD and the built DLLs:
-#   obs-proxy-generator-<ver>-<target>-source.zip
+#   obs-proxy-generator-<ver>-source.zip                         (one for all targets)
 #   obs-proxy-generator-<ver>-<target>-windows-x64.zip           (C:\ProgramData\obs-studio\plugins layout)
 #   obs-proxy-generator-<ver>-<target>-windows-x64-portable.zip  (portable OBS folder layout)
 # Build first: cmake --build --preset windows-x64 / windows-x64-obs30
@@ -33,15 +33,18 @@ $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ("obs-proxy-generator-package-
 
 Push-Location $repo
 try {
+    # the source is the same for every target
+    $srcName = "obs-proxy-generator-$version-source"
+    $src = Join-Path $dist "$srcName.zip"
+    if (Test-Path $src) { Remove-Item $src -Force }
+    git archive --format=zip --prefix="$srcName/" -o $src HEAD
+    if ($LASTEXITCODE) { throw 'git archive failed' }
+    Write-Output "$srcName.zip"
+
     foreach ($t in $targets) {
         $dll = Join-Path $repo "$($t.build)\RelWithDebInfo\obs-proxy-generator.dll"
         if (-not (Test-Path $dll)) { throw "missing $dll (build $($t.build) first)" }
         $name = "obs-proxy-generator-$version-$($t.tag)"
-
-        $src = Join-Path $dist "$name-source.zip"
-        if (Test-Path $src) { Remove-Item $src -Force }
-        git archive --format=zip --prefix="$name-source/" -o $src HEAD
-        if ($LASTEXITCODE) { throw 'git archive failed' }
 
         foreach ($kind in 'normal', 'portable') {
             $zipName = if ($kind -eq 'normal') { "$name-windows-x64" } else { "$name-windows-x64-portable" }
@@ -73,7 +76,6 @@ try {
             Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
             Write-Output ("{0}  ({1})" -f "$zipName.zip", $t.build)
         }
-        Write-Output "$name-source.zip"
     }
 } finally {
     Pop-Location
