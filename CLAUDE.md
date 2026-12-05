@@ -173,5 +173,5 @@ cmake --build --preset windows-x64
 - 2026-12-01: リスケールは拡大しない。「リスケールする」チェック（OBS 同様）を設け、オンのときのみ両方自動を禁止。
 - 2026-12-01: 既存ファイルとぶつかる保存名は上書きせず ` (2)` を付ける。WAV 分割の 2 つ目以降は `_part2`。
 
-- 2026-12-01: プラグイン名は当初 `obs-proxy-recorder` / "Proxy & Sync Recorder for OBS"。OBS 33 版完成時に `obs-proxy-generator` / "Video Proxy Generator" へ改名（DLL・plugins フォルダ・plugin_config フォルダ・内部 ID・テスト用環境変数 `OBS_PROXY_GENERATOR_*` も同名に統一）。website はメールのドメインから仮置き。
+- 2026-12-01: プラグイン名は当初 `obs-proxy-recorder` / "Proxy & Sync Recorder for OBS"。OBS 33 版完成時に `obs-proxy-generator` / "Video Proxy Generator" へ改名（DLL・plugins フォルダ・plugin_config フォルダ・内部 ID・テスト用環境変数 `OBS_PROXY_GENERATOR_*` も同名に統一）。公開時にメールは GitHub の非公開用アドレス、website は GitHub リポジトリ URL に変更（2026-12-06）。
 - 2026-12-01: テンプレート (obsproject/obs-plugintemplate) を取り込み、リモート名は `upstream`。
