@@ -15,9 +15,9 @@ $version = (Get-Content -Raw (Join-Path $repo 'buildspec.json') | ConvertFrom-Js
 $targets = @(
     @{ tag = 'obs33'; title = 'OBS 33 版'; req = 'OBS Studio 33.0 以降 (33.0.3 で動作確認)'; build = 'build_x64'; layout = 'new' },
     @{ tag = 'obs32'; title = 'OBS 32 版'; req = 'OBS Studio 32.1.2 / 32.2.2 (両版で動作確認)'; build = 'build_x64' },
-    # OBS 31.0.x ships older Qt/deps than the 31.1.1 SDK build needs, so 31.x uses the 30.2.3 SDK build
-    @{ tag = 'obs31'; title = 'OBS 31 版'; req = 'OBS Studio 31.0 / 31.1 (31.0.4 / 31.1.2 で動作確認)'; build = 'build_x64_obs30' },
-    @{ tag = 'obs30'; title = 'OBS 30 版'; req = 'OBS Studio 30.2.3 以降の 30.x (30.2.3 で動作確認)'; build = 'build_x64_obs30' }
+    # OBS 31.0.x ships older Qt/deps than the 31.1.1 SDK build needs, so 31.x also uses the 30.2.3 SDK build
+    # (one package for 30 and 31: same DLL and layout)
+    @{ tag = 'obs30'; title = 'OBS 30 / 31 版'; req = 'OBS Studio 30.2.3 以降の 30.x、31.0 / 31.1 (30.2.3 / 31.0.4 / 31.1.2 で動作確認)'; build = 'build_x64_obs30' }
 )
 
 $templates = @{
