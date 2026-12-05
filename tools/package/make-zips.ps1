@@ -9,9 +9,11 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $version = (Get-Content -Raw (Join-Path $repo 'buildspec.json') | ConvertFrom-Json).version
 
-# target tag, title, supported versions, build folder of its DLL
+# target tag, title, supported versions, build folder of its DLL, plugin folder layout:
+#   legacy: bin\64bit\<name>.dll (installer) / obs-plugins\64bit (portable): all OBS versions
+#   new:    <name>\<name>.dll + <name>\data (installer) / plugins\<name>\ (portable): OBS 33+ plugin manager
 $targets = @(
-    @{ tag = 'obs33'; title = 'OBS 33 版'; req = 'OBS Studio 33.0 以降 (33.0.3 で動作確認)'; build = 'build_x64' },
+    @{ tag = 'obs33'; title = 'OBS 33 版'; req = 'OBS Studio 33.0 以降 (33.0.3 で動作確認)'; build = 'build_x64'; layout = 'new' },
     @{ tag = 'obs32'; title = 'OBS 32 版'; req = 'OBS Studio 32.1.2 / 32.2.2 (両版で動作確認)'; build = 'build_x64' },
     # OBS 31.0.x ships older Qt/deps than the 31.1.1 SDK build needs, so 31.x uses the 30.2.3 SDK build
     @{ tag = 'obs31'; title = 'OBS 31 版'; req = 'OBS Studio 31.0 / 31.1 (31.0.4 / 31.1.2 で動作確認)'; build = 'build_x64_obs30' },
@@ -19,8 +21,10 @@ $targets = @(
 )
 
 $templates = @{
-    normal   = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-normal.txt')
-    portable = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-portable.txt')
+    normal       = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-normal.txt')
+    portable     = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-portable.txt')
+    normal_new   = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-normal-new.txt')
+    portable_new = Get-Content -Raw -Encoding utf8 (Join-Path $PSScriptRoot 'readme-portable-new.txt')
 }
 $utf8bom = New-Object Text.UTF8Encoding $true
 $dist = Join-Path $repo 'dist'
@@ -42,9 +46,16 @@ try {
         foreach ($kind in 'normal', 'portable') {
             $zipName = if ($kind -eq 'normal') { "$name-windows-x64" } else { "$name-windows-x64-portable" }
             $stage = Join-Path $stageRoot $zipName
-            if ($kind -eq 'normal') {
+            $newLayout = $t.layout -eq 'new'
+            if ($kind -eq 'normal' -and $newLayout) {
+                $bin = Join-Path $stage 'obs-proxy-generator'
+                $loc = Join-Path $stage 'obs-proxy-generator\data\locale'
+            } elseif ($kind -eq 'normal') {
                 $bin = Join-Path $stage 'obs-proxy-generator\bin\64bit'
                 $loc = Join-Path $stage 'obs-proxy-generator\data\locale'
+            } elseif ($newLayout) {
+                $bin = Join-Path $stage 'plugins\obs-proxy-generator'
+                $loc = Join-Path $stage 'plugins\obs-proxy-generator\data\locale'
             } else {
                 $bin = Join-Path $stage 'obs-plugins\64bit'
                 $loc = Join-Path $stage 'data\obs-plugins\obs-proxy-generator\locale'
@@ -53,7 +64,8 @@ try {
             Copy-Item $dll $bin
             Copy-Item (Join-Path $repo 'data\locale\*.ini') $loc
             Copy-Item (Join-Path $repo 'LICENSE') $stage
-            $txt = $templates[$kind].Replace('@TITLE@', $t.title).Replace('@REQ@', $t.req) -replace "`r?`n", "`r`n"
+            $tmpl = if ($newLayout) { $templates["${kind}_new"] } else { $templates[$kind] }
+            $txt = $tmpl.Replace('@TITLE@', $t.title).Replace('@REQ@', $t.req) -replace "`r?`n", "`r`n"
             [IO.File]::WriteAllText((Join-Path $stage 'はじめにお読みください.txt'), $txt, $utf8bom)
 
             $zip = Join-Path $dist "$zipName.zip"

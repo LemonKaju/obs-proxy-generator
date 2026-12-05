@@ -36,7 +36,8 @@ cmake --build --preset windows-x64
   - テンプレートの `_setup_obs_studio` は OBS < 31 のとき `-A x64`（version 付きだと OBS 30 が arch 名に含めて壊れる）、
     かつ OBS 30 側の依存ダウンロード（prebuilt/Qt/CEF の再取得）を止めてこちらの deps を使わせる。
   - OBS 30 の SDK は CMake 設定を `cmake/<name>/` に置くので、プリセットで `libobs_DIR` 等を指定。
-- OBS への配置（ユーザー単位）: `%ProgramData%\obs-studio\plugins\obs-proxy-generator\bin\64bit\` に dll、`...\data\` に `data/` の中身
+- OBS への配置（ユーザー単位）: OBS 33+ は新配置 `%ProgramData%\obs-studio\plugins\obs-proxy-generator\obs-proxy-generator.dll`
+  と `...\obs-proxy-generator\data\`。32 以前は旧配置 `...\obs-proxy-generator\bin\64bit\` に dll。新旧を同時に置くと 2 重読み込み。
 - 旧バージョン検証用 OBS はポータブル版を別フォルダに展開して使う（インストール済み 33.0.3 は触らない）
 
 ## 構成方針
@@ -149,6 +150,10 @@ cmake --build --preset windows-x64
 - 2026-12-01: FFmpeg AAC の VBR は見送り（OBS の ffmpeg_aac は bitrate しか受けない。自前実装は FFmpeg の
   構造体レイアウトに依存し、OBS のバージョンごとに壊れうる）。libfdk_aac も OBS 側が CBR 固定。
   libfdk の VBR はユーザー提供 DLL を実行時ロードする方式なら可能（未着手）。
+- 2026-12-06: OBS 33 からプラグインマネージャーが新配置（`plugins/<name>/<name>.dll` + `<name>/data`、
+  ポータブルは `<OBS>/plugins/<name>/`）を読み、旧配置は "Legacy" 扱い（33.0.3 でも読み込みは可）。将来に備え
+  OBS 33 向け ZIP のみ新配置（`make-zips.ps1` の `layout = 'new'`）。32 以前は新配置を読まないので旧配置のまま。
+  テストは `obs_harness.py --layout new`。
 - 2026-12-01: OBS 31 向けは legacy-30 の DLL を配布（31.0.4 は 31.1.1 SDK ビルドを "not loaded" で拒否、
   30.2.3 SDK ビルドは 31.0.4 / 31.1.2 とも動作）。配布 ZIP は `tools/package/make-zips.ps1` で作る。
 - 2026-12-01: GPU（テクスチャ）エンコーダーと CPU（raw）エンコーダーでは、同じタイムスタンプのフレームの中身が

@@ -22,8 +22,12 @@ OBS の録画 (または配信) の開始・停止に合わせて、次のファ
 
 1. OBS を終了します。
 2. バイナリ ZIP 内の `obs-proxy-generator` フォルダを `C:\ProgramData\obs-studio\plugins\` に置きます。
-   - `C:\ProgramData\obs-studio\plugins\obs-proxy-generator\bin\64bit\obs-proxy-generator.dll`
-   - `C:\ProgramData\obs-studio\plugins\obs-proxy-generator\data\locale\*.ini`
+   - OBS 33 向け (OBS 33 からの新しいプラグイン配置):
+     `...\plugins\obs-proxy-generator\obs-proxy-generator.dll` と `...\obs-proxy-generator\data\locale\*.ini`
+   - OBS 32 / 31 / 30 向け (従来の配置):
+     `...\plugins\obs-proxy-generator\bin\64bit\obs-proxy-generator.dll` と `...\obs-proxy-generator\data\locale\*.ini`
+   - 以前の版から入れ替えるときは、先に古い `obs-proxy-generator` フォルダを削除してください
+     (新旧の配置が両方あると 2 重に読み込まれます)。
 3. OBS を起動し、「ツール」→「Video Proxy Generator」で設定します。
 
 既定では「プロキシ作成」が 1 つ有効で、録画するたびに `<録画フォルダ>\Proxies\<録画名>_Proxy.<拡張子>` ができます。
@@ -33,8 +37,9 @@ OBS の録画 (または配信) の開始・停止に合わせて、次のファ
 
 ### ポータブル版 OBS の場合
 
-末尾が `-portable` のバイナリ ZIP を使い、中身 (`obs-plugins`・`data` フォルダ) をポータブル版 OBS のフォルダに
-上書きで展開します (`obs-plugins\64bit\obs-proxy-generator.dll` と `data\obs-plugins\obs-proxy-generator\locale\*.ini`)。
+末尾が `-portable` のバイナリ ZIP を使い、中身をポータブル版 OBS のフォルダに展開します。
+OBS 33 向けは `plugins\obs-proxy-generator\` (新しい配置)、32 / 31 / 30 向けは
+`obs-plugins\64bit\obs-proxy-generator.dll` と `data\obs-plugins\obs-proxy-generator\locale\*.ini` (従来の配置) です。
 ポータブル版 OBS は `C:\ProgramData\obs-studio\plugins` を読み込まないので、インストーラー版用と 2 重に動くことはありません。
 設定は `<OBS のフォルダ>\config\obs-studio\plugin_config\obs-proxy-generator\config.json` に保存されます。
 

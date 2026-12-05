@@ -230,15 +230,30 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
                               "outputs": [output_entry(o) for o in outputs]}))
 
 
-def deploy_plugin(obs_root: Path, build_dir: str = "build_x64") -> None:
-    dll = REPO / build_dir / "RelWithDebInfo" / "obs-proxy-generator.dll"
-    dst = obs_root / "obs-plugins" / "64bit"
+def deploy_plugin(obs_root: Path, build_dir: str = "build_x64", layout: str = "legacy") -> None:
+    """Copy the DLL + locale files into the portable OBS.
+    legacy: obs-plugins/64bit + data/obs-plugins/<name> (all versions)
+    new:    plugins/<name>/<name>.dll + plugins/<name>/data (OBS 33+ plugin manager)
+    The other layout is removed so the module is never loaded twice."""
+    import shutil
+    name = "obs-proxy-generator"
+    dll = REPO / build_dir / "RelWithDebInfo" / f"{name}.dll"
+    legacy_bin = obs_root / "obs-plugins" / "64bit"
+    legacy_data = obs_root / "data" / "obs-plugins" / name
+    new_root = obs_root / "plugins" / name
+    if layout == "new":
+        for f in (legacy_bin / f"{name}.dll", legacy_bin / f"{name}.pdb"):
+            f.unlink(missing_ok=True)
+        shutil.rmtree(legacy_data, ignore_errors=True)
+        dst, data_dst = new_root, new_root / "data" / "locale"
+    else:
+        shutil.rmtree(new_root, ignore_errors=True)
+        dst, data_dst = legacy_bin, legacy_data / "locale"
     dst.mkdir(parents=True, exist_ok=True)
     (dst / dll.name).write_bytes(dll.read_bytes())
     pdb = dll.with_suffix(".pdb")
     if pdb.exists():
         (dst / pdb.name).write_bytes(pdb.read_bytes())
-    data_dst = obs_root / "data" / "obs-plugins" / "obs-proxy-generator" / "locale"
     data_dst.mkdir(parents=True, exist_ok=True)
     for f in (REPO / "data" / "locale").glob("*.ini"):
         (data_dst / f.name).write_bytes(f.read_bytes())
@@ -486,6 +501,8 @@ def main() -> int:
                     help="only open the settings dialog (row --ui-row) and save a screenshot")
     ap.add_argument("--ui-row", type=int, default=0)
     ap.add_argument("--ui-scroll", type=int, default=0, help="scroll the editor to this position")
+    ap.add_argument("--layout", default="legacy", choices=["legacy", "new"],
+                    help="plugin folder layout: legacy (all versions) or new (OBS 33+ plugins/<name>/)")
     ap.add_argument("--build-dir", default="build_x64",
                     help="build folder of the DLL to test (build_x64_obs30 for the OBS 30 build)")
     ap.add_argument("--main-encoder", default="obs_x264",
@@ -508,7 +525,7 @@ def main() -> int:
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
     configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks,
               args.main_encoder)
-    deploy_plugin(obs_root, args.build_dir)
+    deploy_plugin(obs_root, args.build_dir, args.layout)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
     if args.ui_shot:
