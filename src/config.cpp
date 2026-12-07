@@ -224,6 +224,8 @@ PluginConfig PluginConfig::Load()
 
 	PluginConfig c;
 	c.enabled = obs_data_has_user_value(d, "enabled") ? obs_data_get_bool(d, "enabled") : true;
+	c.custom_save_dir = obs_data_get_bool(d, "custom_save_dir");
+	c.save_dir = obs_data_get_string(d, "save_dir");
 	obs_data_array_t *arr = obs_data_get_array(d, "outputs");
 	size_t n = obs_data_array_count(arr);
 	for (size_t i = 0; i < n; i++) {
@@ -241,6 +243,8 @@ bool PluginConfig::Save() const
 	obs_data_t *d = obs_data_create();
 	obs_data_set_int(d, "version", 1);
 	obs_data_set_bool(d, "enabled", enabled);
+	obs_data_set_bool(d, "custom_save_dir", custom_save_dir);
+	obs_data_set_string(d, "save_dir", save_dir.c_str());
 	obs_data_array_t *arr = obs_data_array_create();
 	for (auto &o : outputs) {
 		obs_data_t *od = o.ToData();
@@ -456,6 +460,9 @@ std::string MainAudioCodec(SyncTarget target)
 	};
 	if (target == SyncTarget::Streaming)
 		return try_names(stream_names, sizeof(stream_names) / sizeof(*stream_names));
+	const MainProfileInfo info = GetMainProfileInfo(target);
+	if (info.raw()) // ffmpeg_output: FFmpeg's own encoder, by name
+		return AudioCodecFromFFmpegName(info.ff_acodec);
 	return try_names(rec_names, sizeof(rec_names) / sizeof(*rec_names));
 }
 

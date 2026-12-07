@@ -85,6 +85,36 @@ cmake --build --preset windows-x64
   - メイン側は末尾の B フレームが参照先を失ってデコード不能なことがある（OBS 本来の挙動）。比較は `-count_packets` で。
 - 既知の制限: エンコード遅延でフレームスキップが起きると、メインとスケール済みミックスでスキップが揃う保証はない（未対策）。
 
+## 可逆圧縮 / カスタム出力 (FFmpeg) との同期（2026-12-08、`src/sync-session-raw.cpp`）
+
+- 本体は `ffmpeg_output`（エンコーダーなし、生フレームを video_t から直接受け取る）。グループは使えない。
+- **開始**: video_output は入力を接続順に（再帰 mutex 下で、毎回 inputs.num を読み直して）呼ぶ。
+  STARTING で本体より先に観察入力 (RawFrameFirst) を接続し、毎フレーム探り入力 (RawFrameAfterMain) を末尾へ
+  付け直す。探り入力が本体の `obs_output_get_total_frames` == 1 を見たフレームが本体の先頭。その場で
+  `SyncMuxBegin`（`obs_output_begin_data_capture`）→ こちらのエンコーダーが末尾に追加され同じフレームを受け取る。
+  - 重い準備（エンコーダー初期化）は STARTING で済ませる（sync-mux raw 型は start で capture せず、
+    `SyncMuxOpen` でパス確定・パイプ起動、`SyncMuxBegin` で capture）。
+  - 映像は CPU 経路のみ（GPU スケール = 別ミックス = 別の配信列になる）。縮小は video-io の FAST_BILINEAR。
+    テクスチャエンコーダーは `CpuPathTwin`。「録画設定と同じ」映像エンコーダーは x264。
+- **音声開始**: 本体の音声は prepare_audio により「最初の音声受信時点の最新映像フレーム (last_video_ts)」から、
+  サンプル単位（切り捨て）で始まる。audio-io は新しい入力から呼ぶので、本体の activate で接続した観察入力が
+  本体より先に各パケットを見る。その時点の配信番号と先頭フレーム番号から開始位置を再現（`ResolveAudioStartLocked`）。
+  - こちらの音声エンコーダーは keeper 出力（音声のみ）で録画前から回し、パケットを `SyncMuxPushAudio` へ。
+    sync-mux が開始位置で切って pts を 0 起点にずらす。PCM はサンプル単位、圧縮音声は最も近いパケット境界。
+  - 単一種別の出力（raw 型 sync-mux, keeper）に来るパケットは参照カウント付きでない（エンコーダー自身のバッファ）。
+    `obs_encoder_packet_ref` するとヒープ破壊 → 自前でコピー (`packet_copy_tail`)。
+- **終了**: ffmpeg_output はエンコーダーを flush しない（x264 等は遅延分の末尾フレームが失われる）ので、
+  本体ファイルから長さを得る。AVI はヘッダー (strh の dwLength) を読む（ffmpeg が trailer で総数を書く）。
+  それ以外は OBS 同梱の FFmpeg (avformat-6x.dll) を実行時に読み込みパケットを数える（`src/media-probe.*`、
+  使う構造体は 6.1〜8.0 で不変の先頭メンバーのみ）。B フレームの末尾の穴も tail pts で再現。
+  URL 出力・16GB 超は停止時点までの配信フレーム数で推定。
+- 停止直後は本体ファイルがまだ開いている（ffmpeg_deactivate 中）ことがあるので 200ms 間隔で再試行。
+- 検証 (OBS 33.0.3 / 32.2.2 / 32.1.2 / 31.1.2 / 31.0.4 / 30.2.3): 可逆圧縮・カスタム出力 AVI/utvideo・
+  MKV/libx264 で総フレーム数・先頭/末尾フレーム一致、WAV は開始・終了ともサンプル一致（ハーネスで PCM を比較）。
+  URL 出力は `rtsp://192.168.2.2:17557/claude_test`（ユーザーが用意したテスト用サーバー）で確認。
+- ハーネス: `--variant simple-lossless | adv-ffmpeg-avi | adv-ffmpeg-mkv | adv-ffmpeg-url --url <URL>`、
+  `--save-dir <dir>` でプラグインの保存先指定。
+
 ## 設定と出力（`src/config.*`, `src/settings-dialog.cpp`, `src/properties-view.*`）
 
 - 設定は `obs_module_config_path("config.json")`。出力ごとに `preset` を持ち、ファイルに無い項目はそのプリセットの値で補う。
@@ -118,6 +148,8 @@ cmake --build --preset windows-x64
   書かない（33.0 で修正）。メインが `mp4_output` かつ OBS < 33 のとき、CutPlan から映像の最後に届いたフレームと
   音声の最後のパケットを除く（`main_drops_last_packet`）。
 - 配信同期: STREAMING_STARTING/STOPPED。保存名は録画と同じ書式で開始時刻から生成。
+- 保存先: 既定は録画と同じフォルダ。`custom_save_dir` + `save_dir`（全体設定）で固定フォルダ。録画ファイルが
+  無いとき（配信・URL 出力）は save_dir、未指定なら録画設定の録画フォルダ（詳細モードは RecFilePath）。
 
 ## テスト
 

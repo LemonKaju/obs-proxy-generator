@@ -47,7 +47,10 @@ target_sources(
     src/properties-view.cpp
     src/properties-view.hpp
     src/settings-dialog.cpp
+    src/media-probe.cpp
+    src/media-probe.hpp
     src/sync-session.cpp
+    src/sync-session-raw.cpp
     src/sync-session.hpp
     src/sync-mux-output.cpp
     src/sync-mux-output.hpp

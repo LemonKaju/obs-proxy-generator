@@ -131,8 +131,23 @@ VARIANTS = {
     "simple-mkv": ("Simple", "mkv", "Small"),
     "simple-hmp4": ("Simple", "hybrid_mp4", "Small"),
     "simple-stream-mkv": ("Simple", "mkv", "Stream"),
+    "simple-lossless": ("Simple", "mkv", "Lossless"),  # ffmpeg_output: AVI / Ut Video / PCM
     "adv-mkv": ("Advanced", "mkv", None),
     "adv-hmp4": ("Advanced", "hybrid_mp4", None),
+    # advanced "Custom Output (FFmpeg)" (ffmpeg_output)
+    "adv-ffmpeg-avi": ("Advanced", "mkv", None),
+    "adv-ffmpeg-mkv": ("Advanced", "mkv", None),
+    "adv-ffmpeg-url": ("Advanced", "mkv", None),  # needs --url
+}
+
+# AdvOut keys of the custom FFmpeg variants
+FFMPEG_VARIANTS = {
+    "adv-ffmpeg-avi": {"FFFormat": "avi", "FFExtension": "avi", "FFVEncoder": "utvideo",
+                       "FFAEncoder": "pcm_s16le"},
+    "adv-ffmpeg-mkv": {"FFFormat": "matroska", "FFExtension": "mkv", "FFVEncoder": "libx264",
+                       "FFAEncoder": "aac", "FFVBitrate": 8000, "FFABitrate": 192},
+    "adv-ffmpeg-url": {"FFFormat": "rtsp", "FFExtension": "", "FFVEncoder": "libx264",
+                       "FFAEncoder": "aac", "FFVBitrate": 4000, "FFABitrate": 160},
 }
 
 
@@ -177,7 +192,7 @@ def output_entry(spec: str) -> dict:
 
 def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
               outputs: list[str], main_split: bool = False, rec_tracks: int = 1,
-              main_encoder: str = "obs_x264") -> None:
+              main_encoder: str = "obs_x264", url: str = "", save_dir: str = "") -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
     major, minor, patch = obs_version(obs_root)
@@ -201,6 +216,17 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
         write_ini(cfg / "global.ini", {"General": general})
     write_ini(cfg / "user.ini", user)
     rec = str(rec_dir).replace("\\", "/")
+    adv = {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
+           "RecEncoder": main_encoder, "Encoder": main_encoder, "RecTracks": rec_tracks,
+           # OBS's own automatic splitting (advanced mode); 15 min never triggers in tests
+           "RecSplitFile": "true" if main_split else "false", "RecSplitFileType": "Time",
+           "RecSplitFileTime": 15}
+    if variant in FFMPEG_VARIANTS:
+        adv.update({"RecType": "FFmpeg", "FFOutputToFile": "true", "FFFilePath": rec,
+                    "FFAudioMixes": rec_tracks, "FFVGOPSize": 120})
+        adv.update(FFMPEG_VARIANTS[variant])
+        if url:
+            adv.update({"FFOutputToFile": "false", "FFURL": url})
     write_ini(
         cfg / "basic" / "profiles" / "Test" / "basic.ini",
         {
@@ -211,11 +237,7 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
             "SimpleOutput": {"FilePath": rec, "RecFormat2": fmt, "RecQuality": quality or "Small",
                              "RecTracks": rec_tracks,
                              "RecEncoder": "x264", "StreamEncoder": "x264"},
-            "AdvOut": {"RecType": "Standard", "RecFilePath": rec, "RecFormat2": fmt,
-                       "RecEncoder": main_encoder, "Encoder": main_encoder, "RecTracks": rec_tracks,
-                       # OBS's own automatic splitting (advanced mode); 15 min never triggers in tests
-                       "RecSplitFile": "true" if main_split else "false", "RecSplitFileType": "Time",
-                       "RecSplitFileTime": 15},
+            "AdvOut": adv,
         },
     )
     ws = cfg / "plugin_config" / "obs-websocket" / "config.json"
@@ -227,6 +249,7 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
     pc = cfg / "plugin_config" / "obs-proxy-generator" / "config.json"
     pc.parent.mkdir(parents=True, exist_ok=True)
     pc.write_text(json.dumps({"version": 1, "enabled": True,
+                              "custom_save_dir": bool(save_dir), "save_dir": save_dir,
                               "outputs": [output_entry(o) for o in outputs]}))
 
 
@@ -349,7 +372,36 @@ def audio_paths_for(main: str, preset: str, rec_tracks: int) -> list[tuple[int, 
 def output_path_for(main: str, preset: str) -> str:
     p = Path(main)
     sub = p.parent / "Proxies" if preset == "proxy" else p.parent
-    return str(sub / f"{p.stem}{SUFFIX[preset]}{p.suffix}")
+    # "same as recording" for an AVI (Lossless / FFmpeg) recording is Matroska
+    ext = ".mkv" if p.suffix.lower() == ".avi" else p.suffix
+    return str(sub / f"{p.stem}{SUFFIX[preset]}{ext}")
+
+
+def pcm_head(path: str, stream: int, seconds: float) -> bytes:
+    """First `seconds` of an audio track as raw s16le stereo."""
+    return subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-map", f"0:a:{stream}", "-t", str(seconds),
+         "-f", "s16le", "-ac", "2", "-"],
+        capture_output=True, check=True,
+    ).stdout
+
+
+def audio_offset(main: str, out: str, stream: int = 0, search: int = 4800) -> int | None:
+    """Start of `out` relative to `main` in samples (positive: out starts later
+    in the signal), found by matching 100 ms of main sample-exactly; None if
+    there is no exact match within +-search samples."""
+    import array
+    a = array.array("h", pcm_head(main, stream, 0.5))
+    b = array.array("h", pcm_head(out, 0, 0.5))
+    n, s0 = 4800, search
+    if len(a) < 2 * (s0 + n) or len(b) < 2 * (2 * s0 + n):
+        return None
+    ref = a[2 * s0: 2 * (s0 + n)]
+    for off in range(-s0, s0 + 1):
+        st = 2 * (s0 + off)
+        if b[st: st + 2 * n] == ref:
+            return -off
+    return None
 
 
 def audio_end(path: str, stream: int = 0) -> float:
@@ -472,7 +524,8 @@ $g.ReleaseHdc($hdc)
 $bmp.Save('%s')
 Write-Output "saved $($bmp.Width)x$($bmp.Height)"
 """ % (proc.pid, png.replace("'", "''"))
-        out = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, text=True)
+        out = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                             encoding="cp932", errors="replace")
         print(out.stdout.strip(), out.stderr.strip())
         return out.returncode
     finally:
@@ -510,6 +563,8 @@ def main() -> int:
     ap.add_argument("--rec-tracks", type=int, default=1, help="recording audio tracks (bitmask)")
     ap.add_argument("--main-split", action="store_true",
                     help="enable OBS's automatic file splitting (advanced mode)")
+    ap.add_argument("--url", default="", help="custom FFmpeg output URL (adv-ffmpeg-url)")
+    ap.add_argument("--save-dir", default="", help="plugin save folder (custom_save_dir)")
     ap.add_argument("--outputs", default="proxy",
                     help="comma-separated presets to configure (proxy,540,720,wav,flac)")
     args = ap.parse_args()
@@ -524,7 +579,7 @@ def main() -> int:
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
     configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks,
-              args.main_encoder)
+              args.main_encoder, args.url, args.save_dir.replace("\\", "/"))
     deploy_plugin(obs_root, args.build_dir, args.layout)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
@@ -571,12 +626,42 @@ def main() -> int:
             obs.call("SetInputSettings", {"inputName": "Test Pattern", "inputSettings": media_settings})
         time.sleep(3)
 
+        raw_main = args.variant == "simple-lossless" or args.variant in FFMPEG_VARIANTS
+        # sample-exact comparison needs the recording's audio to be PCM
+        pcm_main = raw_main and FFMPEG_VARIANTS.get(args.variant, {}).get("FFAEncoder", "pcm_s16le") == "pcm_s16le"
         rng = random.Random()
         for i in range(args.runs):
             dur = rng.uniform(args.min, args.max)
+            t_start = time.time()
             obs.call("StartRecord")
             time.sleep(dur)
             main_path = obs.call("StopRecord")["outputPath"]
+            if args.url:
+                # recording went to the URL: list what we wrote and check it is sane
+                for _ in range(120):
+                    if not obs.call("GetRecordStatus")["outputActive"]:
+                        break
+                    time.sleep(0.25)
+                time.sleep(4)
+                base = Path(args.save_dir) if args.save_dir else rec_dir
+                files = [f for f in base.rglob("*") if f.is_file() and f.stat().st_mtime >= t_start]
+                if not files:
+                    print(f"[{i}] no output files in {base}")
+                    results.append(False)
+                for f in sorted(files):
+                    if f.suffix in (".wav", ".flac"):
+                        a = probe_audio(str(f))
+                        ok = abs(a["a_dur"] - dur) < 1.0
+                        print(f"[{i}] {f.relative_to(base)} audio {a['a_dur']:.3f}s (clip {dur:.2f}s) "
+                              f"-> {'OK' if ok else 'BAD'}", flush=True)
+                    else:
+                        p = probe(str(f))
+                        ok = abs(p["frames"] / args.fps - dur) < 1.0
+                        print(f"[{i}] {f.relative_to(base)} {p['frames']}f {p['v_dur']:.3f}s a={p['a_dur']} "
+                              f"(clip {dur:.2f}s) -> {'OK' if ok else 'BAD'}", flush=True)
+                    results.append(ok)
+                time.sleep(1)
+                continue
             for _ in range(120):
                 if not obs.call("GetRecordStatus")["outputActive"]:
                     break
@@ -586,6 +671,11 @@ def main() -> int:
                 results.append(False)
                 continue
             m = probe(main_path)
+            if m["a_dur"] is not None and (raw_main or m["a_dur"] != m["a_dur"]):
+                # AVI has no audio duration field, and ffmpeg_output's AAC
+                # duration tag counts the encoder priming: use the end of the
+                # last packet
+                m["a_dur"] = audio_end(main_path, 0)
             for spec in outputs:
                 preset, _, opt = spec.partition(":")
                 if preset in AUDIO_ONLY and opt in ("onefile", "mka"):
@@ -616,6 +706,11 @@ def main() -> int:
                             continue
                         a = probe_audio(path)
                         m_end = audio_end(main_path, stream)
+                        if pcm_main and preset == "wav":
+                            off = audio_offset(main_path, path, stream)
+                            print(f"[{i}] {preset} start offset vs recording: "
+                                  f"{'no exact match' if off is None else f'{off} samples'}", flush=True)
+                            results.append(off == 0)
                         diff_ms = (a["a_dur"] - m_end) * 1000
                         # WAV is cut to the exact sample (MKV timestamps are in ms);
                         # FLAC only at its (larger) frames
@@ -632,8 +727,11 @@ def main() -> int:
                     results.append(False)
                     continue
                 p = probe(path)
+                # raw recordings: our AAC starts at the nearest packet to the
+                # recording's PCM start, so allow half a packet
+                a_tol = 0.012 if raw_main else 0.001
                 same = (m["frames"] == p["frames"] and abs(m["v_dur"] - p["v_dur"]) < 0.5 / args.fps
-                        and (m["a_dur"] is None or abs(m["a_dur"] - p["a_dur"]) < 0.001))
+                        and (m["a_dur"] is None or abs(m["a_dur"] - p["a_dur"]) < a_tol))
                 line = (f"[{i}] {preset:5s} {dur:5.2f}s main={m['frames']}f/{m['v_dur']:.4f}s "
                         f"out={p['frames']}f/{p['v_dur']:.4f}s ({p['size']}) "
                         f"a_dur main={m['a_dur']:.4f} out={p['a_dur']:.4f} -> {'OK' if same else 'MISMATCH'}")

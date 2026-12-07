@@ -82,6 +82,12 @@ struct OutputConfig {
 
 struct PluginConfig {
 	bool enabled = true;
+	/* Base folder of the extra outputs (each output adds its subdir):
+	 * false = the recording's folder (for a custom FFmpeg recording to a URL,
+	 * which has none, `save_dir` or else the standard recording folder);
+	 * true = always `save_dir`. */
+	bool custom_save_dir = false;
+	std::string save_dir;
 	std::vector<OutputConfig> outputs;
 
 	static PluginConfig Default();

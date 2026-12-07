@@ -16,6 +16,7 @@
 
 #include <plugin-support.h>
 
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -33,6 +34,7 @@
 #endif
 
 const char *SYNC_MUX_OUTPUT_ID = "obs_proxy_generator_sync_mux";
+const char *SYNC_MUX_RAW_OUTPUT_ID = "obs_proxy_generator_sync_mux_raw";
 
 /* Wire format shared with obs-ffmpeg-mux (plugins/obs-ffmpeg/ffmpeg-mux/ffmpeg-mux.h),
  * unchanged from OBS 30.2 to 33.0. */
@@ -94,13 +96,31 @@ struct SyncMux {
 	std::shared_ptr<CutPlan> plan;
 	std::deque<encoder_packet> held;
 
+	/* raw-recording mode (SYNC_MUX_RAW_OUTPUT_ID) */
+	bool raw = false;
+	bool begun = false;
+	std::vector<obs_encoder_t *> ext_audio; // owned by the session
+	std::deque<encoder_packet> pre_audio;   // until the plan's audio start is known
+	bool audio_based[MAX_AUDIO_MIXES] = {};
+	int64_t audio_base[MAX_AUDIO_MIXES] = {};
+
 	int64_t first_video_pts = INT64_MIN;
 	int64_t max_video_index = -1;
 	int64_t max_audio_sys_dts = INT64_MIN;
 	double max_audio_frame_usec = 0.0; // duration of that packet
 	int64_t max_video_sys_dts = INT64_MIN;
 	int64_t written_video = 0;
+	int64_t packets_written = 0;
+	int64_t received_video = 0;
 };
+
+/* Audio encoder of track `idx`: our external ones (raw mode) or the output's. */
+static obs_encoder_t *audio_enc(SyncMux *m, size_t idx)
+{
+	if (m->raw)
+		return idx < m->ext_audio.size() ? m->ext_audio[idx] : nullptr;
+	return obs_output_get_audio_encoder(m->output, idx);
+}
 
 /* ------------------------------------------------------------------------- */
 /* obs-ffmpeg-mux command line                                               */
@@ -223,7 +243,7 @@ static void add_video_params(SyncMux *m, os_process_args_t *args, obs_encoder_t 
 	os_process_args_add_argf(args, "%d", 0); /* codec tag */
 }
 
-static void add_audio_params(os_process_args_t *args, obs_encoder_t *aenc)
+static void add_audio_params(os_process_args_t *args, obs_encoder_t *aenc, bool mid_stream)
 {
 	obs_data_t *settings = obs_encoder_get_settings(aenc);
 	int bitrate = (int)obs_data_get_int(settings, "bitrate");
@@ -235,7 +255,8 @@ static void add_audio_params(os_process_args_t *args, obs_encoder_t *aenc)
 	os_process_args_add_argf(args, "%d", (int)obs_encoder_get_frame_size(aenc));
 	/* obs-ffmpeg-mux of OBS 32+ expects the encoder priming (padding). */
 	if (obs_get_version() >= MAKE_SEMANTIC_VERSION(32, 0, 0)) {
-		int priming = CoreAudioVbrPriming(aenc);
+		/* Raw mode cuts the audio in mid-stream: there is no priming left. */
+		int priming = mid_stream ? 0 : CoreAudioVbrPriming(aenc);
 		if (priming < 0)
 			priming = get_priming_samples ? (int)get_priming_samples(aenc) : 0;
 		os_process_args_add_argf(args, "%d", priming);
@@ -249,7 +270,7 @@ static os_process_args_t *build_args(SyncMux *m)
 	obs_encoder_t *aencs[MAX_AUDIO_MIXES];
 	int tracks = 0;
 	while (tracks < MAX_AUDIO_MIXES) {
-		obs_encoder_t *a = obs_output_get_audio_encoder(m->output, tracks);
+		obs_encoder_t *a = audio_enc(m, (size_t)tracks);
 		if (!a)
 			break;
 		aencs[tracks++] = a;
@@ -269,7 +290,7 @@ static os_process_args_t *build_args(SyncMux *m)
 	if (tracks) {
 		os_process_args_add_arg(args, obs_encoder_get_codec(aencs[0]));
 		for (int i = 0; i < tracks; i++)
-			add_audio_params(args, aencs[i]);
+			add_audio_params(args, aencs[i], m->raw);
 	}
 	os_process_args_add_arg(args, ""); /* stream key */
 	obs_data_t *settings = obs_output_get_settings(m->output);
@@ -283,6 +304,8 @@ static os_process_args_t *build_args(SyncMux *m)
 
 static bool write_raw(SyncMux *m, const ffm_packet_info &info, const uint8_t *data)
 {
+	if (!m->pipe)
+		return false;
 	if (os_process_pipe_write(m->pipe, (const uint8_t *)&info, sizeof(info)) != sizeof(info))
 		return false;
 	if (info.size && os_process_pipe_write(m->pipe, data, info.size) != info.size)
@@ -300,7 +323,7 @@ struct AudioPacketInfo {
 static AudioPacketInfo audio_packet_info(SyncMux *m, const encoder_packet &pkt)
 {
 	AudioPacketInfo ai;
-	obs_encoder_t *aenc = obs_output_get_audio_encoder(m->output, pkt.track_idx);
+	obs_encoder_t *aenc = audio_enc(m, pkt.track_idx);
 	ai.sample_rate = aenc ? (double)obs_encoder_get_sample_rate(aenc) : 0.0;
 	if (ai.sample_rate <= 0.0)
 		ai.sample_rate = pkt.timebase_den > 0 ? (double)pkt.timebase_den : 48000.0;
@@ -381,6 +404,7 @@ static bool write_packet(SyncMux *m, const encoder_packet &pkt, int64_t pts, int
 	info.keyframe = pkt.keyframe;
 	if (!write_raw(m, info, pkt.data))
 		return false;
+	m->packets_written++;
 	m->cur_size += size;
 	if (!video && pkt.track_idx == 0) {
 		const AudioPacketInfo ai = audio_packet_info(m, pkt);
@@ -411,7 +435,7 @@ static bool send_headers(SyncMux *m)
 			return false;
 	}
 	for (size_t idx = 0;; idx++) {
-		obs_encoder_t *aenc = obs_output_get_audio_encoder(m->output, idx);
+		obs_encoder_t *aenc = audio_enc(m, idx);
 		if (!aenc)
 			break;
 		data = nullptr;
@@ -466,7 +490,15 @@ static bool close_pipe(SyncMux *m)
 {
 	if (!m->active)
 		return false;
+	if (!m->pipe) {
+		/* raw mode, never named (the recording did not start) */
+		m->active = false;
+		mlog(LOG_INFO, "closed without a file");
+		return true;
+	}
 	int ret = os_process_pipe_destroy(m->pipe);
+	if (m->packets_written == 0)
+		os_unlink(m->path.c_str()); // nothing was recorded
 	m->parts.emplace_back(m->path, m->samples_written);
 	if (astrcmpi(m->ext.c_str(), ".flac") == 0) {
 		for (auto &[part_path, samples] : m->parts)
@@ -486,6 +518,100 @@ static void release_held(SyncMux *m)
 	for (auto &pkt : m->held)
 		obs_encoder_packet_release(&pkt);
 	m->held.clear();
+	for (auto &pkt : m->pre_audio)
+		obs_encoder_packet_release(&pkt);
+	m->pre_audio.clear();
+}
+
+/* Refcounted copy of src's data from byte `off` on, in libobs's packet layout
+ * (a long refcount right before the data; released with
+ * obs_encoder_packet_release). obs_encoder_packet_create_instance is not
+ * exported. */
+static void packet_copy_tail(encoder_packet &dst, const encoder_packet &src, size_t off)
+{
+	dst = src;
+	const size_t size = src.size - off;
+	auto *refs = static_cast<long *>(bmalloc(sizeof(long) + size));
+	*refs = 1;
+	dst.data = reinterpret_cast<uint8_t *>(refs + 1);
+	memcpy(dst.data, src.data + off, size);
+	dst.size = size;
+}
+
+/* A packet to keep. Interleaved (A/V) outputs get refcounted instances from
+ * libobs; single-type outputs (the raw flavor, the keeper) get the encoder's
+ * own packet, which must be copied (obs_encoder_packet_ref would write a
+ * refcount in front of the encoder's buffer). */
+static void keep_packet(SyncMux *m, encoder_packet &dst, struct encoder_packet *src)
+{
+	if (m->raw)
+		packet_copy_tail(dst, *src, 0);
+	else
+		obs_encoder_packet_ref(&dst, src);
+}
+
+static void note_audio(SyncMux *m, const encoder_packet &pkt)
+{
+	if (pkt.track_idx == 0 && pkt.sys_dts_usec > m->max_audio_sys_dts) {
+		m->max_audio_sys_dts = pkt.sys_dts_usec;
+		m->max_audio_frame_usec = audio_packet_info(m, pkt).frame_usec;
+	}
+}
+
+/* Raw mode: moves buffered audio that lies within the recording's audio into
+ * `held`, shifted so that the recording's audio start is 0. Raw PCM is cut to
+ * the sample; other codecs start with the packet nearest to the start. */
+static void drain_pre_audio(SyncMux *m)
+{
+	double start = -1.0;
+	if (m->plan) {
+		std::lock_guard<std::mutex> lock(m->plan->mutex);
+		start = m->plan->audio_start_usec;
+	}
+	if (start < 0.0)
+		return;
+	while (!m->pre_audio.empty()) {
+		encoder_packet pkt = m->pre_audio.front();
+		m->pre_audio.pop_front();
+		const size_t t = pkt.track_idx < MAX_AUDIO_MIXES ? pkt.track_idx : 0;
+		if (!m->audio_based[t]) {
+			const AudioPacketInfo ai = audio_packet_info(m, pkt);
+			const double s = (double)pkt.sys_dts_usec;
+			const double dur = ai.frame_usec;
+			if (ai.pcm_frame_bytes) {
+				if (s + dur <= start + 0.5) {
+					obs_encoder_packet_release(&pkt);
+					continue;
+				}
+				const int64_t skip = s < start ? (int64_t)llround((start - s) * ai.sample_rate / 1e6) : 0;
+				const size_t off = (size_t)skip * ai.pcm_frame_bytes;
+				if (off >= pkt.size) {
+					obs_encoder_packet_release(&pkt);
+					continue;
+				}
+				if (off) {
+					encoder_packet cut;
+					packet_copy_tail(cut, pkt, off);
+					cut.pts = pkt.pts + skip;
+					cut.dts = pkt.dts + skip;
+					cut.sys_dts_usec = pkt.sys_dts_usec + (int64_t)llround((double)skip * 1e6 / ai.sample_rate);
+					obs_encoder_packet_release(&pkt);
+					pkt = cut;
+				}
+			} else if (s + dur / 2.0 <= start) {
+				obs_encoder_packet_release(&pkt);
+				continue;
+			}
+			m->audio_based[t] = true;
+			m->audio_base[t] = pkt.dts;
+			mlog(LOG_INFO, "audio track %zu starts %.3f ms after the recording's audio", t,
+			     ((double)pkt.sys_dts_usec - start) / 1000.0);
+		}
+		pkt.pts -= m->audio_base[t];
+		pkt.dts -= m->audio_base[t];
+		note_audio(m, pkt);
+		m->held.push_back(pkt);
+	}
 }
 
 /* Write the held tail according to the main recording's cut and close. */
@@ -495,10 +621,20 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 		return false;
 	m->finalized = true;
 
+	if (m->raw && !m->begun) {
+		/* the recording never got its first frame: nothing to write */
+		release_held(m);
+		mlog(LOG_INFO, "finalize: recording did not start, no file written");
+		return close_pipe(m);
+	}
+
+	if (m->raw)
+		drain_pre_audio(m);
+
 	int64_t video_count = INT64_MAX;
 	int64_t tail_start = INT64_MAX;
 	std::vector<int64_t> tail;
-	int64_t audio_last = INT64_MIN;
+	bool audio_known = false;
 	double audio_end = 0.0; // usec; the main audio ends here
 	bool use_plan = false;
 
@@ -509,10 +645,13 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			video_count = m->plan->video_count;
 			tail = m->plan->video_tail_pts;
 			tail_start = video_count - (int64_t)tail.size();
-			audio_last = m->plan->audio_last_sys_dts;
-			if (audio_last != INT64_MIN) {
+			if (m->raw) {
+				audio_known = m->plan->audio_end_usec > 0.0;
+				audio_end = m->plan->audio_end_usec;
+			} else if (m->plan->audio_last_sys_dts != INT64_MIN) {
+				audio_known = true;
 				double frame = m->plan->audio_frame_usec;
-				audio_end = (double)audio_last + (frame > 0.0 ? frame : 0.0);
+				audio_end = (double)m->plan->audio_last_sys_dts + (frame > 0.0 ? frame : 0.0);
 			}
 		}
 	}
@@ -524,6 +663,12 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			/* fallback: plain ffmpeg_muxer rule on our own stop time */
 			if (pkt.sys_dts_usec < m->stop_usec)
 				ok = write_unchanged(m, pkt);
+		} else if (pkt.type == OBS_ENCODER_VIDEO && !m->exact && m->raw) {
+			/* as many frames as the recording, in decode order */
+			if (m->written_video < video_count)
+				ok = write_unchanged(m, pkt);
+			else
+				dropped_v++;
 		} else if (pkt.type == OBS_ENCODER_VIDEO && !m->exact) {
 			/* same rule as the recording's own muxer */
 			if (pkt.sys_dts_usec < m->stop_usec)
@@ -547,7 +692,7 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 			} else {
 				ok = write_unchanged(m, pkt);
 			}
-		} else if (audio_last == INT64_MIN) {
+		} else if (!audio_known) {
 			if (pkt.sys_dts_usec < m->stop_usec)
 				ok = write_unchanged(m, pkt);
 			else
@@ -589,6 +734,27 @@ static bool finalize_locked(SyncMux *m, bool plan_usable)
 	return close_pipe(m);
 }
 
+/* Writes what is safely older than any possible cut. Returns false on a pipe error. */
+static bool flush_old(SyncMux *m, int64_t newest_usec)
+{
+	if (m->stopping || !m->pipe)
+		return true;
+	if (!m->sent_headers) {
+		if (!send_headers(m))
+			return false;
+		m->sent_headers = true;
+	}
+	while (!m->held.empty() && m->held.front().sys_dts_usec < newest_usec - HOLD_USEC) {
+		encoder_packet &front = m->held.front();
+		bool ok = write_unchanged(m, front);
+		obs_encoder_packet_release(&front);
+		m->held.pop_front();
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
 static bool ready_to_finalize(SyncMux *m)
 {
 	if (!m->plan)
@@ -596,12 +762,17 @@ static bool ready_to_finalize(SyncMux *m)
 	std::lock_guard<std::mutex> lock(m->plan->mutex);
 	if (!m->plan->resolved)
 		return false;
-	bool has_audio = obs_output_get_audio_encoder(m->output, 0) != nullptr;
-	bool video_ok = m->exact ? m->max_video_index >= m->plan->video_count - 1
+	bool has_audio = audio_enc(m, 0) != nullptr;
+	bool video_ok = m->exact  ? m->max_video_index >= m->plan->video_count - 1
+			: m->raw ? m->received_video >= m->plan->video_count
 				 : m->max_video_sys_dts >= m->stop_usec;
-	bool audio_ok = !has_audio || m->plan->audio_last_sys_dts == INT64_MIN ||
-			(double)m->max_audio_sys_dts + m->max_audio_frame_usec >=
-				(double)m->plan->audio_last_sys_dts + m->plan->audio_frame_usec;
+	const double have = (double)m->max_audio_sys_dts + m->max_audio_frame_usec;
+	bool audio_ok;
+	if (m->raw)
+		audio_ok = !has_audio || m->plan->audio_end_usec <= 0.0 || have >= m->plan->audio_end_usec;
+	else
+		audio_ok = !has_audio || m->plan->audio_last_sys_dts == INT64_MIN ||
+			   have >= (double)m->plan->audio_last_sys_dts + m->plan->audio_frame_usec;
 	return video_ok && audio_ok;
 }
 
@@ -629,6 +800,7 @@ static void *mux_create(obs_data_t *, obs_output_t *output)
 {
 	auto *m = new SyncMux();
 	m->output = output;
+	m->raw = strcmp(obs_output_get_id(output), SYNC_MUX_RAW_OUTPUT_ID) == 0;
 	std::lock_guard<std::mutex> lock(instances_mutex);
 	instances[output] = m;
 	return m;
@@ -665,13 +837,15 @@ static bool mux_start(void *data)
 	const uint64_t split_bytes = (uint64_t)obs_data_get_int(settings, "split_bytes");
 	obs_data_release(settings);
 
-	FILE *test = os_fopen(path.c_str(), "wb");
-	if (!test) {
-		obs_output_set_last_error(m->output, "Unable to write to the proxy path");
-		return false;
+	if (!m->raw) {
+		FILE *test = os_fopen(path.c_str(), "wb");
+		if (!test) {
+			obs_output_set_last_error(m->output, "Unable to write to the proxy path");
+			return false;
+		}
+		fclose(test);
+		os_unlink(path.c_str());
 	}
-	fclose(test);
-	os_unlink(path.c_str());
 
 	std::lock_guard<std::mutex> lock(m->mutex);
 	m->path = path;
@@ -693,12 +867,15 @@ static bool mux_start(void *data)
 	m->cur_size = 0;
 	m->samples_written = 0;
 	m->parts.clear();
-	os_process_args_t *args = build_args(m);
-	m->pipe = os_process_pipe_create2(args, "w");
-	os_process_args_destroy(args);
-	if (!m->pipe) {
-		obs_output_set_last_error(m->output, "Failed to start obs-ffmpeg-mux");
-		return false;
+	m->pipe = nullptr;
+	if (!m->raw) {
+		os_process_args_t *args = build_args(m);
+		m->pipe = os_process_pipe_create2(args, "w");
+		os_process_args_destroy(args);
+		if (!m->pipe) {
+			obs_output_set_last_error(m->output, "Failed to start obs-ffmpeg-mux");
+			return false;
+		}
 	}
 
 	m->active = true;
@@ -713,8 +890,20 @@ static bool mux_start(void *data)
 	m->max_audio_frame_usec = 0.0;
 	m->max_video_sys_dts = INT64_MIN;
 	m->written_video = 0;
+	m->packets_written = 0;
+	m->received_video = 0;
+	m->begun = false;
+	for (size_t i = 0; i < MAX_AUDIO_MIXES; i++) {
+		m->audio_based[i] = false;
+		m->audio_base[i] = 0;
+	}
 	release_held(m);
 
+	if (m->raw) {
+		/* SyncMuxOpen() names the file, SyncMuxBegin() starts capturing */
+		mlog(LOG_INFO, "prepared (waiting for the recording's first frame)");
+		return true;
+	}
 	obs_output_begin_data_capture(m->output, 0);
 	mlog(LOG_INFO, "Writing file '%s'...", m->path.c_str());
 	return true;
@@ -755,7 +944,7 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 			end = close_pipe(m);
 			fail = true;
 		} else {
-			if (!m->sent_headers) {
+			if (!m->sent_headers && m->pipe) {
 				if (!send_headers(m)) {
 					mlog(LOG_ERROR, "failed to send headers");
 					close_pipe(m);
@@ -766,6 +955,7 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 
 			if (!fail) {
 				if (pkt->type == OBS_ENCODER_VIDEO) {
+					m->received_video++;
 					if (m->first_video_pts == INT64_MIN)
 						m->first_video_pts = pkt->pts;
 					int64_t idx = pkt->pts - m->first_video_pts;
@@ -773,9 +963,8 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 						m->max_video_index = idx;
 					if (pkt->sys_dts_usec > m->max_video_sys_dts)
 						m->max_video_sys_dts = pkt->sys_dts_usec;
-				} else if (pkt->track_idx == 0 && pkt->sys_dts_usec > m->max_audio_sys_dts) {
-					m->max_audio_sys_dts = pkt->sys_dts_usec;
-					m->max_audio_frame_usec = audio_packet_info(m, *pkt).frame_usec;
+				} else {
+					note_audio(m, *pkt);
 				}
 
 				if (pkt->type == OBS_ENCODER_VIDEO && m->audio_only) {
@@ -786,23 +975,18 @@ static void mux_packet(void *data, struct encoder_packet *pkt)
 				}
 
 				encoder_packet ref;
-				obs_encoder_packet_ref(&ref, pkt);
+				keep_packet(m, ref, pkt);
 				m->held.push_back(ref);
+
+				if (m->raw)
+					drain_pre_audio(m);
 
 				/* Flush what is safely older than any possible cut. */
 				if (!m->stopping) {
-					while (!m->held.empty() &&
-					       m->held.front().sys_dts_usec < pkt->sys_dts_usec - HOLD_USEC) {
-						encoder_packet &front = m->held.front();
-						bool ok = write_unchanged(m, front);
-						obs_encoder_packet_release(&front);
-						m->held.pop_front();
-						if (!ok) {
-							mlog(LOG_ERROR, "pipe write failed");
-							close_pipe(m);
-							fail = true;
-							break;
-						}
+					if (!flush_old(m, pkt->sys_dts_usec)) {
+						mlog(LOG_ERROR, "pipe write failed");
+						close_pipe(m);
+						fail = true;
 					}
 				} else if (ready_to_finalize(m)) {
 					end = finalize_locked(m, true);
@@ -839,6 +1023,11 @@ void RegisterSyncMuxOutput()
 	info.encoded_packet = mux_packet;
 	info.get_total_bytes = mux_total_bytes;
 	obs_register_output(&info);
+
+	/* raw-recording flavor: libobs only drives its video encoder */
+	info.id = SYNC_MUX_RAW_OUTPUT_ID;
+	info.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_ENCODED;
+	obs_register_output(&info);
 }
 
 void SyncMuxSetPlan(obs_output_t *output, std::shared_ptr<CutPlan> plan)
@@ -850,6 +1039,115 @@ void SyncMuxSetPlan(obs_output_t *output, std::shared_ptr<CutPlan> plan)
 	}
 	std::lock_guard<std::mutex> lock(m->mutex);
 	m->plan = std::move(plan);
+}
+
+void SyncMuxSetExternalAudio(obs_output_t *output, const std::vector<obs_encoder_t *> &encoders)
+{
+	auto *m = find_instance(output);
+	if (!m)
+		return;
+	std::lock_guard<std::mutex> lock(m->mutex);
+	m->ext_audio = encoders;
+}
+
+bool SyncMuxOpen(obs_output_t *output, const std::string &path)
+{
+	auto *m = find_instance(output);
+	if (!m || !m->raw)
+		return false;
+	std::lock_guard<std::mutex> lock(m->mutex);
+	if (!m->active || m->pipe || m->finalized)
+		return false;
+	m->path = path;
+	size_t dot = path.find_last_of('.');
+	size_t slash = path.find_last_of("/\\");
+	if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+		m->base_path = path.substr(0, dot);
+		m->ext = path.substr(dot);
+	} else {
+		m->base_path = path;
+		m->ext.clear();
+	}
+	FILE *test = os_fopen(path.c_str(), "wb");
+	if (!test) {
+		mlog(LOG_ERROR, "Unable to write to '%s'", path.c_str());
+		return false;
+	}
+	fclose(test);
+	os_unlink(path.c_str());
+
+	os_process_args_t *args = build_args(m);
+	m->pipe = os_process_pipe_create2(args, "w");
+	os_process_args_destroy(args);
+	if (!m->pipe) {
+		mlog(LOG_ERROR, "Failed to start obs-ffmpeg-mux");
+		return false;
+	}
+	mlog(LOG_INFO, "Writing file '%s'...", m->path.c_str());
+	return true;
+}
+
+bool SyncMuxBegin(obs_output_t *output)
+{
+	auto *m = find_instance(output);
+	if (!m || !m->raw)
+		return false;
+	{
+		std::lock_guard<std::mutex> lock(m->mutex);
+		if (!m->active || m->begun || m->finalized)
+			return false;
+		m->begun = true;
+	}
+	return obs_output_begin_data_capture(output, 0);
+}
+
+void SyncMuxPushAudio(obs_output_t *output, struct encoder_packet *pkt)
+{
+	auto *m = find_instance(output);
+	if (!m || !pkt)
+		return;
+	bool end = false, fail = false;
+	{
+		std::lock_guard<std::mutex> lock(m->mutex);
+		if (!m->active || m->finalized || !m->raw)
+			return;
+		encoder_packet ref;
+		keep_packet(m, ref, pkt);
+		m->pre_audio.push_back(ref);
+		drain_pre_audio(m);
+		if (!m->stopping) {
+			if (!flush_old(m, pkt->sys_dts_usec)) {
+				mlog(LOG_ERROR, "pipe write failed");
+				close_pipe(m);
+				fail = true;
+			}
+		} else if (ready_to_finalize(m)) {
+			end = finalize_locked(m, true);
+		}
+	}
+	if (fail)
+		obs_output_signal_stop(m->output, OBS_OUTPUT_ERROR);
+	else if (end)
+		obs_output_end_data_capture(m->output);
+}
+
+void SyncMuxPlanUpdated(obs_output_t *output)
+{
+	auto *m = find_instance(output);
+	if (!m)
+		return;
+	bool end = false;
+	{
+		std::lock_guard<std::mutex> lock(m->mutex);
+		if (!m->active || m->finalized)
+			return;
+		if (m->raw)
+			drain_pre_audio(m);
+		if (m->stopping && ready_to_finalize(m))
+			end = finalize_locked(m, true);
+	}
+	if (end)
+		obs_output_end_data_capture(m->output);
 }
 
 void SyncMuxFinalizeNow(obs_output_t *output)

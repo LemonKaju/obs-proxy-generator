@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QEvent>
 #include <QComboBox>
+#include <QFileDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -50,6 +51,15 @@ static std::string encoder_display_name(const std::string &id)
 {
 	const char *n = id.empty() ? nullptr : obs_encoder_get_display_name(id.c_str());
 	return n ? n : id;
+}
+
+/* Encoder "same as recording" stands for: the recording's, or for a recording
+ * without libobs encoders (Lossless / custom FFmpeg) our fallback. */
+static std::string same_video_encoder(SyncTarget sync)
+{
+	if (GetMainProfileInfo(sync).raw())
+		return RawMainFallbackVideoEncoder();
+	return MainVideoEncoderId(sync);
 }
 
 /* Mouse-wheel over a number field must not change it (too easy to hit while
@@ -124,6 +134,40 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent), work(GlobalCo
 	enabled_box->setChecked(work.enabled);
 	connect(enabled_box, &QCheckBox::toggled, this, [this](bool on) { work.enabled = on; });
 	root->addWidget(enabled_box);
+
+	/* base folder of all outputs */
+	{
+		auto *row = new QHBoxLayout();
+		auto *custom = new QCheckBox(T("Settings.CustomSaveDir"));
+		custom->setChecked(work.custom_save_dir);
+		auto *dir = new QLineEdit(utf8(work.save_dir));
+		dir->setPlaceholderText(T("Settings.SaveDirPlaceholder"));
+		auto *browse = new QPushButton(T("Settings.Browse"));
+		row->addWidget(custom);
+		row->addWidget(dir, 1);
+		row->addWidget(browse);
+		root->addLayout(row);
+		auto *note = new QLabel(T("Settings.SaveDirNote"));
+		note->setWordWrap(true);
+		root->addWidget(note);
+		connect(custom, &QCheckBox::toggled, this, [this](bool on) {
+			work.custom_save_dir = on;
+			ScheduleEditorRebuild(); // path preview
+		});
+		connect(dir, &QLineEdit::textEdited, this, [this](const QString &t) {
+			work.save_dir = t.trimmed().toUtf8().constData();
+			UpdateError();
+		});
+		connect(browse, &QPushButton::clicked, this, [this, dir] {
+			QString d = QFileDialog::getExistingDirectory(this, T("Settings.CustomSaveDir"), dir->text());
+			if (d.isEmpty())
+				return;
+			dir->setText(d);
+			work.save_dir = d.toUtf8().constData();
+			UpdateError();
+			ScheduleEditorRebuild();
+		});
+	}
 
 	auto *split = new QSplitter(Qt::Horizontal);
 	root->addWidget(split, 1);
@@ -400,7 +444,8 @@ void SettingsDialog::BuildEditor()
 	preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
 	auto update_preview = [this, preview, fmt] {
 		const OutputConfig &cc = Cur();
-		QString p = T("Settings.RecordingFolder");
+		QString p = work.custom_save_dir && !work.save_dir.empty() ? utf8(work.save_dir)
+									   : T("Settings.RecordingFolder");
 		if (!cc.subdir.empty())
 			p += "/" + utf8(cc.subdir);
 		p += "/" + T("Settings.RecordingName") + utf8(cc.suffix);
@@ -457,6 +502,19 @@ void SettingsDialog::BuildEditor()
 		note->setWordWrap(true);
 		gf->addRow(QString(), note);
 	}
+	if (main.raw() && c.sync == SyncTarget::Recording) {
+		auto *note = new QLabel(T(main.kind == MainKind::Lossless ? "Settings.RawLosslessNote" : "Settings.RawFFmpegNote"));
+		note->setWordWrap(true);
+		gf->addRow(note);
+		const bool avi = main.kind == MainKind::Lossless || main.ff_format == "avi";
+		if (main.to_url || !avi) {
+			auto *warn = new QLabel(T(main.to_url ? "Settings.RawUrlWarning" : "Settings.RawCountNote"));
+			if (main.to_url)
+				warn->setStyleSheet("color: #e0a040;");
+			warn->setWordWrap(true);
+			gf->addRow(warn);
+		}
+	}
 	if (main.split) {
 		auto *warn = new QLabel(T("Settings.MainSplitWarning"));
 		warn->setStyleSheet("color: #e0a040;");
@@ -502,9 +560,15 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		return group;
 	}
 
-	const std::string main_id = MainVideoEncoderId(c.sync);
+	const MainProfileInfo main = GetMainProfileInfo(c.sync);
+	const bool raw = main.raw();
+	const std::string main_id = same_video_encoder(c.sync);
 	auto *enc = new QComboBox();
-	enc->addItem(T("Settings.SameAsRecording") + " (" + utf8(encoder_display_name(main_id)) + ")", "same");
+	enc->addItem(T("Settings.SameAsRecording") + " (" +
+			     (raw ? T("Settings.RawSameEncoder").arg(utf8(encoder_display_name(main_id)))
+				  : utf8(encoder_display_name(main_id))) +
+			     ")",
+		     "same");
 	{
 		const char *id = nullptr;
 		for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
@@ -555,7 +619,17 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 	f->addRow(exact_note);
 
 	/* GPU-path and CPU-path encoders see frames one frame apart */
-	if (c.exact && !eff_id.empty() && !main_id.empty()) {
+	if (raw && !eff_id.empty() && EncoderUsesTexture(eff_id.c_str())) {
+		/* the recording takes CPU frames: we always use the CPU path then */
+		const std::string twin = CpuPathTwin(eff_id);
+		auto *path_note = new QLabel(twin.empty() ? T("Settings.RawGpuWarn")
+							  : T("Settings.RawPathSwitchNote")
+								    .arg(utf8(encoder_display_name(twin))));
+		if (twin.empty())
+			path_note->setStyleSheet("color: #e0a040;");
+		path_note->setWordWrap(true);
+		f->addRow(path_note);
+	} else if (!raw && c.exact && !eff_id.empty() && !main_id.empty()) {
 		const bool main_tex = EncoderUsesTexture(main_id.c_str());
 		const bool out_tex = EncoderUsesTexture(eff_id.c_str());
 		QLabel *path_note = nullptr;
@@ -593,7 +667,8 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		const OutputConfig &cc = Cur();
 		long_side->setEnabled(cc.rescale);
 		short_side->setEnabled(cc.rescale);
-		filter->setEnabled(cc.rescale);
+		/* recordings without libobs encoders: scaled on the CPU (bilinear) */
+		filter->setEnabled(cc.rescale && !GetMainProfileInfo(cc.sync).raw());
 		uint32_t cx = 0, cy = 0, ox = 0, oy = 0;
 		MainVideoSize(cc.sync, cx, cy);
 		ComputeScaledSize(cc, cx, cy, ox, oy);
@@ -620,6 +695,11 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 	f->addRow(T("Settings.LongSide"), long_side);
 	f->addRow(T("Settings.ShortSide"), short_side);
 	f->addRow(T("Settings.ScaleFilter"), filter);
+	if (raw) {
+		auto *note = new QLabel(T("Settings.RawScaleNote"));
+		note->setWordWrap(true);
+		f->addRow(QString(), note);
+	}
 	f->addRow(T("Settings.Resolution"), res);
 
 	/* encoder settings */
@@ -708,16 +788,29 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 	});
 	f->addRow(T("Settings.AudioCodec"), codec);
 
+	const bool raw = GetMainProfileInfo(c.sync).raw();
 	if (c.audio_codec == "same") {
-		auto *note = new QLabel(T("Settings.AudioSameNote"));
+		auto *note = new QLabel(T(raw ? "Settings.AudioSameRawNote" : "Settings.AudioSameNote"));
 		note->setWordWrap(true);
 		f->addRow(note);
-		return group;
+		if (!raw)
+			return group;
 	}
 
-	const AudioCodecInfo *ac = FindAudioCodec(c.audio_codec);
-	if (!ac)
+	const std::string eff_codec = c.audio_codec == "same"
+					      ? AudioCodecFromFFmpegName(GetMainProfileInfo(c.sync).ff_acodec)
+					      : c.audio_codec;
+	if (raw && eff_codec.rfind("pcm_", 0) != 0) {
+		/* compressed packets cannot be cut: start at the nearest packet */
+		auto *note = new QLabel(T("Settings.RawAudioStartNote"));
+		note->setWordWrap(true);
+		f->addRow(note);
+	}
+
+	const AudioCodecInfo *ac = c.audio_codec == "same" ? nullptr : FindAudioCodec(c.audio_codec);
+	if (!ac && c.audio_codec != "same")
 		return group;
+	if (ac) {
 
 	auto *enc = new QComboBox();
 	if (ac->encoders.size() > 1) {
@@ -813,6 +906,8 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		}
 	}
 
+	} // codec settings
+
 	auto *tracks_mode = new QComboBox();
 	tracks_mode->addItem(T(c.sync == SyncTarget::Streaming ? "Settings.TracksAutoStream" : "Settings.TracksAutoRecord"),
 			     true);
@@ -884,7 +979,7 @@ void SettingsDialog::FitCodecsToFormat()
 	const bool webm = strcmp(fmt->id, "webm") == 0;
 
 	if (c.video && !fmt->audio_only) {
-		const std::string main_id = MainVideoEncoderId(c.sync);
+		const std::string main_id = same_video_encoder(c.sync);
 		const std::string eff = c.video_encoder == "same" ? main_id : c.video_encoder;
 		const bool fits = !eff.empty() && FormatSupportsVideoCodec(*fmt, obs_get_encoder_codec(eff.c_str()));
 		if (webm) {
@@ -936,6 +1031,11 @@ void SettingsDialog::FitCodecsToFormat()
 
 bool SettingsDialog::Validate(QString &message, int &row)
 {
+	if (work.custom_save_dir && work.save_dir.empty()) {
+		row = -1;
+		message = T("Settings.Error.NoSaveDir");
+		return false;
+	}
 	for (size_t i = 0; i < work.outputs.size(); i++) {
 		const OutputConfig &c = work.outputs[i];
 		const QString name = utf8(c.name);

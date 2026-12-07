@@ -1,4 +1,5 @@
 #include "sync-session.hpp"
+#include "sync-session-internal.hpp"
 #include "main-profile.hpp"
 #include "coreaudio-aac.hpp"
 
@@ -118,7 +119,7 @@ void RegisterGateEncoder()
 /* interleaving and the sync muxer's frame counting work; the sync muxer      */
 /* never writes them.                                                         */
 
-static const char *ANCHOR_ENCODER_ID = "obs_proxy_generator_anchor";
+const char *ANCHOR_ENCODER_ID = "obs_proxy_generator_anchor";
 static uint8_t anchor_byte = 0;
 
 static const char *anchor_name(void *)
@@ -256,6 +257,36 @@ void RegisterObserverOutput()
 	obs_register_output(&info);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Keeper output (raw recordings): runs our audio encoders from before the    */
+/* recording starts and hands every packet to the sync muxer.                 */
+
+const char *KEEPER_OUTPUT_ID = "obs_proxy_generator_audio_keeper";
+
+static const char *keeper_name(void *)
+{
+	return "Video Proxy Generator Audio Keeper";
+}
+
+void keeper_set_target(obs_output_t *keeper, void (*fn)(struct encoder_packet *, void *), void *param)
+{
+	observer_set_target(keeper, fn, param);
+}
+
+void RegisterKeeperOutput()
+{
+	struct obs_output_info info = {};
+	info.id = KEEPER_OUTPUT_ID;
+	info.flags = OBS_OUTPUT_AUDIO | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK;
+	info.get_name = keeper_name;
+	info.create = observer_create; // same bookkeeping as the observer
+	info.destroy = observer_destroy;
+	info.start = observer_start;
+	info.stop = observer_stop;
+	info.encoded_packet = observer_packet;
+	obs_register_output(&info);
+}
+
 void RegisterNullOutput()
 {
 	struct obs_output_info info = {};
@@ -274,17 +305,17 @@ void RegisterNullOutput()
 
 /* Always deferred to a later UI event-loop iteration (obs_queue_task(OBS_TASK_UI)
  * runs the task synchronously when already on the UI thread). */
-static void post_to_ui(std::function<void()> fn)
+void post_to_ui(std::function<void()> fn)
 {
 	QMetaObject::invokeMethod(QCoreApplication::instance(), std::move(fn), Qt::QueuedConnection);
 }
 
-static void queue_reap()
+void queue_reap()
 {
 	post_to_ui([] { ReapFinishedSessions(); });
 }
 
-static uint64_t frame_interval_ns()
+uint64_t frame_interval_ns()
 {
 	struct obs_video_info ovi = {};
 	if (!obs_get_video_info(&ovi) || !ovi.fps_num)
@@ -292,7 +323,7 @@ static uint64_t frame_interval_ns()
 	return util_mul_div64(1000000000ULL, ovi.fps_den, ovi.fps_num);
 }
 
-static void split_path(const std::string &path, std::string &dir, std::string &stem, std::string &ext)
+void split_path(const std::string &path, std::string &dir, std::string &stem, std::string &ext)
 {
 	size_t slash = path.find_last_of("/\\");
 	dir = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
@@ -323,10 +354,6 @@ obs_encoder_t *SyncSession::FindMainVideoEncoder()
 	 * StartRecording()/StartStreaming(), i.e. after the STARTING event.
 	 * Resolve it the same way the frontend will, by its well-known name. */
 	MainProfileInfo info = GetMainProfileInfo(target);
-	if (!info.supported) {
-		obs_log(LOG_WARNING, "[sync] custom FFmpeg / lossless recording is not supported");
-		return nullptr;
-	}
 	main_format = info.format;
 	if (info.split)
 		obs_log(LOG_WARNING, "[sync] OBS automatic file splitting is on: extra outputs are not split and "
@@ -344,7 +371,7 @@ obs_encoder_t *SyncSession::FindMainVideoEncoder()
 	return enc;
 }
 
-static const FormatInfo *resolve_format(const OutputConfig &cfg, const std::string &main_format, const char *vcodec)
+const FormatInfo *resolve_format(const OutputConfig &cfg, const std::string &main_format, const char *vcodec)
 {
 	const FormatInfo *f = FindFormat(cfg.format == "same" ? main_format : cfg.format);
 	if (!f)
@@ -567,6 +594,38 @@ void SyncSession::AttachAudio(ExtraOutput &x)
 	obs_data_release(as);
 }
 
+/* Folder and file-name stem our files are named after: the recording's file,
+ * or (streaming, recording to a URL) a name generated like a recording's. The
+ * folder follows the plugin's save-folder setting. */
+void SyncSession::ResolveNames(std::string &dir, std::string &stem)
+{
+	std::string main_path;
+	if (target == SyncTarget::Recording && !(raw && main_info.to_url)) {
+		obs_data_t *ms = obs_output_get_settings(main_output);
+		main_path = obs_data_get_string(ms, raw ? "url" : "path");
+		obs_data_release(ms);
+	}
+	std::string ext;
+	dir.clear();
+	stem.clear();
+	if (!main_path.empty()) {
+		split_path(main_path, dir, stem, ext);
+	} else {
+		char *name = os_generate_formatted_filename("mkv", !main_info.no_space, main_info.filename_format.c_str());
+		std::string d;
+		split_path(name ? name : "recording.mkv", d, stem, ext);
+		bfree(name);
+	}
+
+	const PluginConfig &pc = GlobalConfig();
+	if (pc.custom_save_dir && !pc.save_dir.empty())
+		dir = pc.save_dir;
+	else if (main_path.empty())
+		dir = !pc.save_dir.empty()             ? pc.save_dir
+		      : !main_info.std_rec_dir.empty() ? main_info.std_rec_dir
+						       : main_info.rec_dir;
+}
+
 std::string SyncSession::MakePath(const ExtraOutput &x, const std::string &dir, const std::string &stem)
 {
 	std::string sub = dir;
@@ -600,6 +659,14 @@ bool SyncSession::Prepare()
 	if (!main_output) {
 		obs_log(LOG_WARNING, "[sync] no %s output", target == SyncTarget::Streaming ? "streaming" : "recording");
 		return false;
+	}
+
+	main_info = GetMainProfileInfo(target);
+	const char *main_type = obs_output_get_id(main_output);
+	if (main_type && strcmp(main_type, "ffmpeg_output") == 0) {
+		/* Lossless / custom FFmpeg: no libobs encoders to synchronize with */
+		raw = true;
+		return PrepareRaw();
 	}
 
 	main_video_encoder = FindMainVideoEncoder();
@@ -746,22 +813,8 @@ void SyncSession::StartExtras()
 		return;
 	}
 
-	std::string main_path;
-	if (target == SyncTarget::Recording) {
-		obs_data_t *ms = obs_output_get_settings(main_output);
-		main_path = obs_data_get_string(ms, "path");
-		obs_data_release(ms);
-	} else {
-		/* Streaming has no file: name ours like a recording started now. */
-		MainProfileInfo info = GetMainProfileInfo(target);
-		char *name = os_generate_formatted_filename("mkv", !info.no_space, info.filename_format.c_str());
-		if (name && !info.rec_dir.empty())
-			main_path = info.rec_dir + "/" + name;
-		bfree(name);
-	}
-
-	std::string dir, stem, ext;
-	split_path(main_path, dir, stem, ext);
+	std::string dir, stem;
+	ResolveNames(dir, stem);
 
 	/* Duration of one main audio packet, to know where the main audio ends. */
 	if (obs_encoder_t *main_a = obs_output_get_audio_encoder(main_output, 0)) {
@@ -792,7 +845,7 @@ void SyncSession::StartExtras()
 		obs_output_add_packet_callback(x->output, OnExtraPacket, x.get());
 #endif
 
-		if (main_path.empty()) {
+		if (dir.empty()) {
 			obs_log(LOG_WARNING, "[sync] no output directory; %s disabled", x->label.c_str());
 			StartNullFallback(*x);
 		} else if (obs_output_start(x->output)) {
@@ -836,6 +889,11 @@ void SyncSession::StopExtras(bool force)
 	for (auto &x : extras) {
 		if (!x->started)
 			continue;
+		if (raw && !x->begun) {
+			/* prepared but never capturing: closes without a file */
+			obs_output_force_stop(x->output);
+			continue;
+		}
 		obs_output_t *out = obs_output_active(x->output) ? x->output : x->null_output;
 		obs_log(LOG_INFO, "[sync] stopping %s (%s, active=%d)%s", x->label.c_str(),
 			out ? obs_output_get_name(out) : "none", out ? (int)obs_output_active(out) : 0,
@@ -852,6 +910,14 @@ void SyncSession::StopExtras(bool force)
 void SyncSession::OnMainStopping(void *param, calldata_t *)
 {
 	auto *self = static_cast<SyncSession *>(param);
+
+	if (self->raw) {
+		/* frames delivered so far (the recording gets at most one more):
+		 * fallback length when the recording's own cannot be read */
+		self->raw_stop_deliveries = self->raw_deliveries.load();
+		self->stop_called_ns = os_gettime_ns();
+		return;
+	}
 
 	/* The main output samples its stop timestamp right after this signal
 	 * returns, and our outputs sample theirs inside obs_output_stop(). Both
@@ -1057,6 +1123,10 @@ void SyncSession::OnMainStopped()
 	if (main_stopped)
 		return;
 	main_stopped = true;
+	if (raw) {
+		OnMainStoppedRaw();
+		return;
+	}
 	if (!stop_called_ns) {
 		/* stopping signal was missed (e.g. forced stop) */
 		stop_called_ns = os_gettime_ns();
@@ -1118,8 +1188,12 @@ void SyncSession::LogSummary()
 
 void SyncSession::Teardown()
 {
+	if (raw)
+		DisconnectRaw();
 	if (signals_connected && main_output) {
 		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "stopping", OnMainStopping,
+					  this);
+		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "activate", OnMainActivate,
 					  this);
 #if LIBOBS_API_MAJOR_VER >= 31
 		obs_output_remove_packet_callback(main_output, OnMainPacket, this);
@@ -1142,6 +1216,13 @@ void SyncSession::Teardown()
 	}
 
 	for (auto &x : extras) {
+		if (x->keeper) {
+			keeper_set_target(x->keeper, nullptr, nullptr);
+			if (obs_output_active(x->keeper))
+				obs_output_force_stop(x->keeper);
+			obs_output_release(x->keeper);
+			x->keeper = nullptr;
+		}
 		if (x->output) {
 			signal_handler_disconnect(obs_output_get_signal_handler(x->output), "stop", OnExtraStop,
 						  x.get());

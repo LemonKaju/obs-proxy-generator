@@ -4,7 +4,24 @@
 #include <util/config-file.h>
 #include <util/dstr.h>
 
+#include <cstdio>
 #include <cstring>
+
+static std::string cfg_str(config_t *cfg, const char *section, const char *key)
+{
+	const char *v = config_get_string(cfg, section, key);
+	return v ? v : "";
+}
+
+/* FFmpeg muxer name (AdvOut/FFFormat) -> our format id for "same". */
+static std::string format_from_ffmpeg_muxer(const std::string &muxer)
+{
+	if (muxer == "matroska")
+		return "mkv";
+	if (muxer == "mp4" || muxer == "mov" || muxer == "flv" || muxer == "webm" || muxer == "mpegts")
+		return muxer;
+	return "mkv"; // avi and anything else we cannot write
+}
 
 MainProfileInfo GetMainProfileInfo(SyncTarget target)
 {
@@ -21,29 +38,47 @@ MainProfileInfo GetMainProfileInfo(SyncTarget target)
 	const char *rec_format = nullptr;
 	if (info.advanced) {
 		const char *rec_type = config_get_string(cfg, "AdvOut", "RecType");
-		if (rec_type && astrcmpi(rec_type, "FFmpeg") == 0)
-			info.supported = target == SyncTarget::Streaming;
+		const bool ffmpeg = rec_type && astrcmpi(rec_type, "FFmpeg") == 0;
 		const char *rec_enc = config_get_string(cfg, "AdvOut", "RecEncoder");
 		const bool rec_uses_stream = rec_enc && astrcmpi(rec_enc, "none") == 0;
 		info.encoder_name = (target == SyncTarget::Streaming || rec_uses_stream) ? "advanced_video_stream"
 											 : "advanced_video_recording";
 		rec_format = config_get_string(cfg, "AdvOut", "RecFormat2");
-		const char *dir = config_get_string(cfg, "AdvOut", "RecFilePath");
-		info.rec_dir = dir ? dir : "";
+		info.std_rec_dir = cfg_str(cfg, "AdvOut", "RecFilePath");
+		info.rec_dir = info.std_rec_dir;
 		info.no_space = config_get_bool(cfg, "AdvOut", "RecFileNameWithoutSpace");
-		info.split = target == SyncTarget::Recording && config_get_bool(cfg, "AdvOut", "RecSplitFile") &&
-			     !(rec_type && astrcmpi(rec_type, "FFmpeg") == 0);
+		info.split = target == SyncTarget::Recording && config_get_bool(cfg, "AdvOut", "RecSplitFile") && !ffmpeg;
+		if (ffmpeg && target == SyncTarget::Recording) {
+			/* AdvancedOutput.cpp: ffmpegRecording = FFOutputToFile */
+			info.kind = MainKind::FFmpeg;
+			info.encoder_name.clear();
+			info.to_url = !config_get_bool(cfg, "AdvOut", "FFOutputToFile");
+			info.rec_dir = info.to_url ? "" : cfg_str(cfg, "AdvOut", "FFFilePath");
+			info.no_space = config_get_bool(cfg, "AdvOut", "FFFileNameWithoutSpace");
+			info.ff_format = cfg_str(cfg, "AdvOut", "FFFormat");
+			info.ff_vcodec = cfg_str(cfg, "AdvOut", "FFVEncoder");
+			info.ff_acodec = cfg_str(cfg, "AdvOut", "FFAEncoder");
+			info.format = format_from_ffmpeg_muxer(info.ff_format);
+			return info;
+		}
 	} else {
 		const char *quality = config_get_string(cfg, "SimpleOutput", "RecQuality");
-		if (target == SyncTarget::Recording && quality && strcmp(quality, "Lossless") == 0)
-			info.supported = false;
 		const bool rec_uses_stream = quality && strcmp(quality, "Stream") == 0;
 		info.encoder_name = (target == SyncTarget::Streaming || rec_uses_stream) ? "simple_video_stream"
 											 : "simple_video_recording";
 		rec_format = config_get_string(cfg, "SimpleOutput", "RecFormat2");
-		const char *dir = config_get_string(cfg, "SimpleOutput", "FilePath");
-		info.rec_dir = dir ? dir : "";
+		info.rec_dir = cfg_str(cfg, "SimpleOutput", "FilePath");
 		info.no_space = config_get_bool(cfg, "SimpleOutput", "FileNameWithoutSpace");
+		if (target == SyncTarget::Recording && quality && strcmp(quality, "Lossless") == 0) {
+			/* SimpleOutput::LoadRecordingPreset_Lossless */
+			info.kind = MainKind::Lossless;
+			info.encoder_name.clear();
+			info.ff_format = "avi";
+			info.ff_vcodec = "utvideo";
+			info.ff_acodec = "pcm_s16le";
+			info.format = "mkv";
+			return info;
+		}
 	}
 	info.format = FormatFromObsRecFormat(rec_format);
 	return info;
@@ -52,6 +87,8 @@ MainProfileInfo GetMainProfileInfo(SyncTarget target)
 std::string MainVideoEncoderId(SyncTarget target)
 {
 	MainProfileInfo info = GetMainProfileInfo(target);
+	if (info.encoder_name.empty())
+		return "";
 	obs_encoder_t *enc = obs_get_encoder_by_name(info.encoder_name.c_str());
 	std::string id = enc ? obs_encoder_get_id(enc) : "";
 	obs_encoder_release(enc);
@@ -71,38 +108,58 @@ uint32_t MainAudioTracks(SyncTarget target)
 		return 1;
 	const char *mode = config_get_string(cfg, "Output", "Mode");
 	const bool advanced = mode && astrcmpi(mode, "Advanced") == 0;
+	const uint32_t all = (1u << MAX_AUDIO_MIXES) - 1;
 
 	if (!advanced) {
 		if (target == SyncTarget::Streaming)
 			return 1; // simple mode streams track 1
 		const char *quality = config_get_string(cfg, "SimpleOutput", "RecQuality");
 		const char *format = config_get_string(cfg, "SimpleOutput", "RecFormat2");
-		if ((quality && strcmp(quality, "Stream") == 0) || (format && strcmp(format, "flv") == 0))
+		const bool lossless = quality && strcmp(quality, "Lossless") == 0;
+		if (!lossless &&
+		    ((quality && strcmp(quality, "Stream") == 0) || (format && strcmp(format, "flv") == 0)))
 			return 1; // recording shares the stream's single track
-		int64_t tracks = config_get_int(cfg, "SimpleOutput", "RecTracks") & ((1 << MAX_AUDIO_MIXES) - 1);
-		return tracks ? (uint32_t)tracks : 1u;
+		/* (Lossless: ffmpeg_output mixers = RecTracks) */
+		uint32_t tracks = (uint32_t)config_get_int(cfg, "SimpleOutput", "RecTracks") & all;
+		return tracks ? tracks : 1u;
 	}
 
 	if (target == SyncTarget::Streaming)
 		return track_bit(config_get_int(cfg, "AdvOut", "TrackIndex"));
+	const char *rec_type = config_get_string(cfg, "AdvOut", "RecType");
+	if (rec_type && astrcmpi(rec_type, "FFmpeg") == 0) {
+		uint32_t mixes = (uint32_t)config_get_int(cfg, "AdvOut", "FFAudioMixes") & all;
+		return mixes ? mixes : 1u;
+	}
 	const char *format = config_get_string(cfg, "AdvOut", "RecFormat2");
 	if (format && strcmp(format, "flv") == 0)
 		return track_bit(config_get_int(cfg, "AdvOut", "FLVTrack"));
-	int64_t tracks = config_get_int(cfg, "AdvOut", "RecTracks") & ((1 << MAX_AUDIO_MIXES) - 1);
+	uint32_t tracks = (uint32_t)config_get_int(cfg, "AdvOut", "RecTracks") & all;
 	if (!tracks) // legacy configurations, as in AdvancedOutput.cpp
 		return track_bit(config_get_int(cfg, "AdvOut", "TrackIndex"));
-	return (uint32_t)tracks;
+	return tracks;
 }
 
 void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy)
 {
 	cx = cy = 0;
 	MainProfileInfo info = GetMainProfileInfo(target);
-	obs_encoder_t *enc = obs_get_encoder_by_name(info.encoder_name.c_str());
-	if (enc) {
-		cx = obs_encoder_get_width(enc);
-		cy = obs_encoder_get_height(enc);
-		obs_encoder_release(enc);
+	if (info.kind == MainKind::FFmpeg) {
+		config_t *cfg = obs_frontend_get_profile_config();
+		const std::string res = cfg ? cfg_str(cfg, "AdvOut", "FFRescaleRes") : "";
+		int w = 0, h = 0;
+		if (cfg && config_get_bool(cfg, "AdvOut", "FFRescale") && sscanf(res.c_str(), "%dx%d", &w, &h) == 2 &&
+		    w > 0 && h > 0) {
+			cx = (uint32_t)w;
+			cy = (uint32_t)h;
+		}
+	} else if (!info.encoder_name.empty()) {
+		obs_encoder_t *enc = obs_get_encoder_by_name(info.encoder_name.c_str());
+		if (enc) {
+			cx = obs_encoder_get_width(enc);
+			cy = obs_encoder_get_height(enc);
+			obs_encoder_release(enc);
+		}
 	}
 	if (!cx || !cy) {
 		struct obs_video_info ovi = {};
@@ -111,4 +168,20 @@ void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy)
 			cy = ovi.output_height;
 		}
 	}
+}
+
+const char *RawMainFallbackVideoEncoder()
+{
+	return "obs_x264";
+}
+
+std::string AudioCodecFromFFmpegName(const std::string &name)
+{
+	if (name == "aac" || name == "libfdk_aac" || name == "aac_mf")
+		return "aac";
+	if (name == "libopus" || name == "opus")
+		return "opus";
+	if (name == "pcm_s16le" || name == "pcm_s24le" || name == "pcm_f32le" || name == "flac" || name == "alac")
+		return name;
+	return "";
 }

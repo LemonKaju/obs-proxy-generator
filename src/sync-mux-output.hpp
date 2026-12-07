@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 /*
@@ -27,6 +28,15 @@ struct CutPlan {
 	/* Duration of one main audio packet; the main audio ends at
 	 * audio_last_sys_dts + audio_frame_usec. 0 = unknown. */
 	double audio_frame_usec = 0.0;
+
+	/* Recording without libobs encoders (ffmpeg_output: Lossless / custom
+	 * FFmpeg). Our audio comes from encoders that started before the
+	 * recording; it is cut to [audio_start_usec, audio_end_usec) of the
+	 * system clock (raw PCM to the sample, other codecs to the nearest packet
+	 * boundary) and moved to start at 0. */
+	bool raw = false;
+	double audio_start_usec = -1.0; // < 0: not known yet
+	double audio_end_usec = 0.0;    // valid once resolved; 0 = unknown
 };
 
 /*
@@ -36,7 +46,22 @@ struct CutPlan {
  * recording kept.
  */
 extern const char *SYNC_MUX_OUTPUT_ID;
+/* Same muxer for ffmpeg_output recordings: video-only as far as libobs is
+ * concerned (audio is pushed in with SyncMuxPushAudio), started in two steps:
+ * obs_output_start() prepares (encoders initialized, nothing captured yet),
+ * SyncMuxOpen() names the file and SyncMuxBegin() starts capturing. */
+extern const char *SYNC_MUX_RAW_OUTPUT_ID;
 void RegisterSyncMuxOutput();
 void SyncMuxSetPlan(obs_output_t *output, std::shared_ptr<CutPlan> plan);
 /* Finalize with whatever has been received (fallback when packets stop). */
 void SyncMuxFinalizeNow(obs_output_t *output);
+
+/* Raw-recording mode (SYNC_MUX_RAW_OUTPUT_ID) */
+void SyncMuxSetExternalAudio(obs_output_t *output, const std::vector<obs_encoder_t *> &encoders);
+bool SyncMuxOpen(obs_output_t *output, const std::string &path);
+/* Starts capture (video encoder connects); may be called on the video thread. */
+bool SyncMuxBegin(obs_output_t *output);
+/* An audio packet of external encoder `pkt->track_idx`. */
+void SyncMuxPushAudio(obs_output_t *output, struct encoder_packet *pkt);
+/* Re-examine buffered audio after the plan's audio start became known. */
+void SyncMuxPlanUpdated(obs_output_t *output);

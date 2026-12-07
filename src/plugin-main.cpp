@@ -35,6 +35,7 @@ void RegisterNullOutput();
 void RegisterGateEncoder();
 void RegisterAnchorEncoder();
 void RegisterObserverOutput();
+void RegisterKeeperOutput();
 void OpenSettingsDialog();
 
 /* Accessed on the UI thread only. */
@@ -132,6 +133,7 @@ bool obs_module_load(void)
 	RegisterGateEncoder();
 	RegisterAnchorEncoder();
 	RegisterObserverOutput();
+	RegisterKeeperOutput();
 	RegisterSyncMuxOutput();
 	RegisterCoreAudioVbrEncoder();
 	GlobalConfig() = PluginConfig::Load();

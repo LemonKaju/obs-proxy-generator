@@ -3,6 +3,7 @@
 #include <obs.h>
 
 #include "config.hpp"
+#include "main-profile.hpp"
 #include "sync-mux-output.hpp"
 
 #include <atomic>
@@ -27,6 +28,10 @@ struct ExtraOutput {
 	 * put the output on the encoder group's start frame. */
 	obs_encoder_t *video_encoder = nullptr;
 	std::vector<obs_encoder_t *> audio_encoders; // our own (not shared) audio encoders
+	/* raw recordings: audio-only output that runs `audio_encoders` from before
+	 * the recording starts and hands their packets to `output` */
+	obs_output_t *keeper = nullptr;
+	std::atomic<bool> begun{false}; // raw recordings: capture started on the first frame
 
 	/* Started instead of `output` when the real output fails to start, so
 	 * that the encoder group (and thus the main recording) is not stalled. */
@@ -75,6 +80,53 @@ public:
 	void StopExtras(bool force);
 
 private:
+	/* --- recordings without libobs encoders (ffmpeg_output), see sync-session-raw.cpp --- */
+	bool raw = false;
+	MainProfileInfo main_info;
+	bool PrepareRaw();
+	bool CreateExtraRaw(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy);
+	void AttachAudioRaw(ExtraOutput &x);
+	void StartExtrasRaw();
+	void OnMainStoppedRaw();
+	void ResolveRawPlan(int attempt);
+	void ApplyRawPlan(int64_t count, std::vector<int64_t> tail, double audio_span_sec, const char *source);
+	void DisconnectRaw();
+	void ResolveAudioStartLocked();
+	void SetAudioStart(uint64_t ts_ns, const char *why);
+	void ResolveNames(std::string &dir, std::string &stem);
+	/* first video input (before the recording's): every frame delivered */
+	static void RawFrameFirst(void *param, struct video_data *frame);
+	/* re-appended behind the recording's input until its first frame */
+	static void RawFrameAfterMain(void *param, struct video_data *frame);
+	/* audio input called before the recording's (audio inputs run newest first) */
+	static void RawAudio(void *param, size_t mix_idx, struct audio_data *data);
+	static void OnMainActivate(void *param, calldata_t *cd);
+	static void OnKeeperPacket(struct encoder_packet *pkt, void *param);
+	video_t *raw_video = nullptr;
+	audio_t *raw_audio = nullptr;
+	size_t raw_audio_mix = 0;
+	bool raw_first_connected = false;
+	std::atomic<bool> raw_after_connected{false};
+	std::atomic<bool> raw_audio_connected{false};
+	static const size_t RAW_RING = 16384;
+	std::vector<uint64_t> raw_ring = std::vector<uint64_t>(RAW_RING); // frame timestamps by delivery index
+	std::atomic<uint64_t> raw_deliveries{0};
+	int raw_stale_total = -1;
+	bool raw_seen_zero = false;
+	std::atomic<bool> raw_started{false};
+	uint64_t raw_t0_index = 0;
+	uint64_t raw_t0_ts = 0;
+	uint64_t raw_stop_deliveries = 0;
+	struct AudioRec {
+		uint64_t ts;
+		uint64_t end;
+		int64_t delivery; // latest video delivery started then (-1: none)
+	};
+	std::mutex raw_audio_mutex;
+	std::vector<AudioRec> raw_audio_recs;
+	bool raw_audio_start_known = false;
+	uint64_t raw_audio_start_ns = 0;
+
 	SyncSession() = default;
 
 	obs_encoder_t *FindMainVideoEncoder();
