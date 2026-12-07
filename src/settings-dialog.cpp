@@ -667,8 +667,7 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 		const OutputConfig &cc = Cur();
 		long_side->setEnabled(cc.rescale);
 		short_side->setEnabled(cc.rescale);
-		/* recordings without libobs encoders: scaled on the CPU (bilinear) */
-		filter->setEnabled(cc.rescale && !GetMainProfileInfo(cc.sync).raw());
+		filter->setEnabled(cc.rescale);
 		uint32_t cx = 0, cy = 0, ox = 0, oy = 0;
 		MainVideoSize(cc.sync, cx, cy);
 		ComputeScaledSize(cc, cx, cy, ox, oy);
@@ -695,11 +694,6 @@ QWidget *SettingsDialog::BuildVideoGroup(OutputConfig &c, const FormatInfo *fmt)
 	f->addRow(T("Settings.LongSide"), long_side);
 	f->addRow(T("Settings.ShortSide"), short_side);
 	f->addRow(T("Settings.ScaleFilter"), filter);
-	if (raw) {
-		auto *note = new QLabel(T("Settings.RawScaleNote"));
-		note->setWordWrap(true);
-		f->addRow(QString(), note);
-	}
 	f->addRow(T("Settings.Resolution"), res);
 
 	/* encoder settings */

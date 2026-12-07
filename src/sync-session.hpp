@@ -32,6 +32,7 @@ struct ExtraOutput {
 	 * the recording starts and hands their packets to `output` */
 	obs_output_t *keeper = nullptr;
 	std::atomic<bool> begun{false}; // raw recordings: capture started on the first frame
+	bool on_mix = false;            // raw recordings: encoder on a GPU-scaled video mix
 
 	/* Started instead of `output` when the real output fails to start, so
 	 * that the encoder group (and thus the main recording) is not stalled. */
@@ -102,6 +103,23 @@ private:
 	static void RawAudio(void *param, size_t mix_idx, struct audio_data *data);
 	static void OnMainActivate(void *param, calldata_t *cd);
 	static void OnKeeperPacket(struct encoder_packet *pkt, void *param);
+	/* GPU-scaled outputs live on video mixes of their own (own frame stream,
+	 * same timestamps): one watcher per mix starts them on the frame whose
+	 * timestamp is the recording's first, once that is decided. */
+	struct MixWatch {
+		SyncSession *self = nullptr;
+		video_t *video = nullptr;
+		obs_encoder_t *warm = nullptr;     // keeps the mix rendering before the start
+		obs_output_t *warm_out = nullptr;
+		bool connected = false;
+		std::atomic<bool> started{false};
+		std::vector<ExtraOutput *> extras;
+	};
+	std::vector<std::unique_ptr<MixWatch>> raw_mixes;
+	std::atomic<uint64_t> raw_decided_ts{0}; // last frame the probe saw the recording not start on
+	std::atomic<bool> raw_main_activated{false};
+	void SetUpMixWatches();
+	static void RawMixFrame(void *param, struct video_data *frame);
 	video_t *raw_video = nullptr;
 	audio_t *raw_audio = nullptr;
 	size_t raw_audio_mix = 0;

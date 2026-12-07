@@ -739,6 +739,10 @@ static bool flush_old(SyncMux *m, int64_t newest_usec)
 {
 	if (m->stopping || !m->pipe)
 		return true;
+	/* Some encoders (NVENC) have their headers only after the first frame;
+	 * audio pushed in (raw mode) can come before that. */
+	if (!m->sent_headers && !m->audio_only && m->received_video == 0)
+		return true;
 	if (!m->sent_headers) {
 		if (!send_headers(m))
 			return false;

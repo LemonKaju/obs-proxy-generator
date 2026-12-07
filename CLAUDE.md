@@ -94,8 +94,13 @@ cmake --build --preset windows-x64
   `SyncMuxBegin`（`obs_output_begin_data_capture`）→ こちらのエンコーダーが末尾に追加され同じフレームを受け取る。
   - 重い準備（エンコーダー初期化）は STARTING で済ませる（sync-mux raw 型は start で capture せず、
     `SyncMuxOpen` でパス確定・パイプ起動、`SyncMuxBegin` で capture）。
-  - 映像は CPU 経路のみ（GPU スケール = 別ミックス = 別の配信列になる）。縮小は video-io の FAST_BILINEAR。
-    テクスチャエンコーダーは `CpuPathTwin`。「録画設定と同じ」映像エンコーダーは x264。
+  - 映像は CPU 経路のみ（テクスチャエンコーダーは `CpuPathTwin`）。「録画設定と同じ」映像エンコーダーは
+    NVENC > AMD > Intel QSV > x264 の H.264 で使えるもの（`RawMainFallbackVideoEncoder`）。
+  - 縮小は GPU（通常録画と同じ別ミックス）。ミックスは別スレッドの別配信列だがタイムスタンプは同じなので、
+    ミックスごとの観察入力 (RawMixFrame) が「本体側で そのタイムスタンプの判定が済む」まで待ち（最大 200ms）、
+    t0 と同じフレームならその場で開始。ミックスは開始前から回すため何もしないエンコーダー (mix keeper) を載せる。
+    （CPU 縮小は obs-nvenc 31+ が encodeWidth を video_t の大きさで初期化するため壊れる。）
+  - 映像ヘッダー (extradata) は NVENC だと最初のフレーム後にしか無い → 最初の映像パケットまでヘッダー送出を待つ。
 - **音声開始**: 本体の音声は prepare_audio により「最初の音声受信時点の最新映像フレーム (last_video_ts)」から、
   サンプル単位（切り捨て）で始まる。audio-io は新しい入力から呼ぶので、本体の activate で接続した観察入力が
   本体より先に各パケットを見る。その時点の配信番号と先頭フレーム番号から開始位置を再現（`ResolveAudioStartLocked`）。

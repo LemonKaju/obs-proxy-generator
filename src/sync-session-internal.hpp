@@ -7,6 +7,7 @@
 #include <string>
 
 extern const char *ANCHOR_ENCODER_ID;
+extern const char *NULL_OUTPUT_ID;
 extern const char *KEEPER_OUTPUT_ID;
 
 /* Always deferred to a later UI event-loop iteration. */

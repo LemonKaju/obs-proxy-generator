@@ -47,8 +47,9 @@ void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy);
 uint32_t MainAudioTracks(SyncTarget target);
 
 /* Video encoder used for "same as recording" when the recording has no libobs
- * encoder to copy (Lossless / FFmpeg). */
-const char *RawMainFallbackVideoEncoder();
+ * encoder to copy (Lossless / FFmpeg): H.264 on NVIDIA, AMD, Intel hardware,
+ * else x264 (the first one usable here). */
+std::string RawMainFallbackVideoEncoder();
 /* Our audio codec id for an FFmpeg audio encoder name ("libopus" -> "opus"),
  * "" if we have no such codec. */
 std::string AudioCodecFromFFmpegName(const std::string &name);

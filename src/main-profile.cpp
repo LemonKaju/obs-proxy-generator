@@ -170,8 +170,22 @@ void MainVideoSize(SyncTarget target, uint32_t &cx, uint32_t &cy)
 	}
 }
 
-const char *RawMainFallbackVideoEncoder()
+std::string RawMainFallbackVideoEncoder()
 {
+	/* Per vendor: the GPU-path id (its CPU-path twin is used at run time,
+	 * see CpuPathTwin) or else a CPU-path one. */
+	static const char *const order[] = {
+		"obs_nvenc_h264_tex", "jim_nvenc",         "obs_nvenc_h264_soft", "ffmpeg_nvenc", // NVIDIA
+		"h264_texture_amf",   "h264_fallback_amf",                                      // AMD
+		"obs_qsv11_v2",       "obs_qsv11_soft_v2",                                      // Intel
+	};
+	for (const char *id : order) {
+		if (!EncoderRegistered(id) || (obs_get_encoder_caps(id) & OBS_ENCODER_CAP_DEPRECATED))
+			continue;
+		if (EncoderUsesTexture(id) && CpuPathTwin(id).empty())
+			continue; // no CPU path to record with
+		return id;
+	}
 	return "obs_x264";
 }
 

@@ -193,8 +193,87 @@ bool SyncSession::PrepareRaw()
 		}
 	}
 
+	SetUpMixWatches();
 	post_to_ui([self = shared_from_this()] { self->StartExtrasRaw(); });
 	return true;
+}
+
+void SyncSession::SetUpMixWatches()
+{
+	for (auto &x : extras) {
+		if (!x->started || !x->cfg.video)
+			continue;
+		video_t *v = obs_encoder_video(x->video_encoder); // moved to its mix when initialized
+		if (!v || v == raw_video)
+			continue;
+		MixWatch *w = nullptr;
+		for (auto &m : raw_mixes) {
+			if (m->video == v)
+				w = m.get();
+		}
+		if (!w) {
+			auto m = std::make_unique<MixWatch>();
+			m->self = this;
+			m->video = v;
+			/* a do-nothing encoder on the same mix keeps it rendering */
+			m->warm = obs_video_encoder_create(ANCHOR_ENCODER_ID, "proxy-generator mix keeper", nullptr,
+							   nullptr);
+			if (m->warm) {
+				obs_encoder_set_scaled_size(m->warm, obs_encoder_get_width(x->video_encoder),
+							    obs_encoder_get_height(x->video_encoder));
+				obs_encoder_set_gpu_scale_type(m->warm, ScaleTypeFromString(x->cfg.scale_filter));
+				obs_encoder_set_video(m->warm, obs_get_video());
+				m->warm_out = obs_output_create(NULL_OUTPUT_ID, "proxy-generator mix keeper", nullptr,
+								nullptr);
+				obs_output_set_video_encoder(m->warm_out, m->warm);
+				if (!obs_output_start(m->warm_out))
+					obs_log(LOG_ERROR, "[sync] mix keeper failed to start");
+				else if (obs_encoder_video(m->warm) != v)
+					obs_log(LOG_WARNING, "[sync] mix keeper is on another mix; scaled outputs may not start");
+			}
+			m->connected = video_output_connect(v, nullptr, RawMixFrame, m.get());
+			w = m.get();
+			raw_mixes.push_back(std::move(m));
+		}
+		w->extras.push_back(x.get());
+		x->on_mix = true;
+	}
+	if (!raw_mixes.empty())
+		obs_log(LOG_INFO, "[sync] %zu GPU-scaled video mix(es) watched", raw_mixes.size());
+}
+
+void SyncSession::RawMixFrame(void *param, struct video_data *frame)
+{
+	auto *w = static_cast<MixWatch *>(param);
+	SyncSession *self = w->self;
+	if (w->started.load(std::memory_order_acquire))
+		return;
+	const uint64_t ts = frame->timestamp;
+	if (!self->raw_main_activated.load(std::memory_order_acquire))
+		return; // the recording cannot have taken a frame yet
+
+	/* Mixes have video threads of their own: wait until the recording's
+	 * thread has decided about this timestamp (bounded). */
+	const uint64_t deadline = os_gettime_ns() + 200000000ULL;
+	while (!self->raw_started.load(std::memory_order_acquire) &&
+	       self->raw_decided_ts.load(std::memory_order_acquire) < ts && os_gettime_ns() < deadline)
+		os_sleep_ms(1);
+	if (!self->raw_started.load(std::memory_order_acquire))
+		return;
+	const uint64_t t0 = self->raw_t0_ts;
+	if (ts < t0)
+		return;
+	if (ts > t0)
+		obs_log(LOG_WARNING, "[sync] GPU-scaled outputs start %.1f ms after the recording's first frame",
+			(double)(ts - t0) / 1e6);
+	w->started.store(true, std::memory_order_release);
+	/* our encoders are appended behind this watcher and get this frame */
+	for (ExtraOutput *x : w->extras) {
+		if (SyncMuxBegin(x->output))
+			x->begun = true;
+		else
+			obs_log(LOG_ERROR, "[sync] %s: failed to start capturing", x->label.c_str());
+	}
 }
 
 bool SyncSession::CreateExtraRaw(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy)
@@ -210,7 +289,7 @@ bool SyncSession::CreateExtraRaw(const OutputConfig &cfg, uint32_t base_cx, uint
 		std::string id = cfg.video_encoder == "same" ? RawMainFallbackVideoEncoder() : cfg.video_encoder;
 		if (!EncoderRegistered(id.c_str())) {
 			obs_log(LOG_WARNING, "[sync] %s: encoder '%s' unavailable, using %s", x->label.c_str(), id.c_str(),
-				RawMainFallbackVideoEncoder());
+				RawMainFallbackVideoEncoder().c_str());
 			id = RawMainFallbackVideoEncoder();
 		}
 		const std::string settings_id = id;
@@ -240,12 +319,14 @@ bool SyncSession::CreateExtraRaw(const OutputConfig &cfg, uint32_t base_cx, uint
 
 		uint32_t cx, cy;
 		ComputeScaledSize(cfg, base_cx, base_cy, cx, cy);
-		/* Scaled on the CPU by the video output (a GPU-scaled copy would be a
-		 * separate frame stream). */
-		if (cx != base_cx || cy != base_cy)
+		/* GPU-scaled: the encoder moves to a video mix of its own (see
+		 * SetUpMixWatches for how it still starts on the recording's frame) */
+		if (cx != base_cx || cy != base_cy) {
 			obs_encoder_set_scaled_size(x->video_encoder, cx, cy);
-		obs_log(LOG_INFO, "[sync] %s: %ux%u -> %ux%u (CPU scaling), %s quality %d, %s, %s", x->label.c_str(),
-			base_cx, base_cy, cx, cy, id.c_str(), cfg.quality, x->format->id,
+			obs_encoder_set_gpu_scale_type(x->video_encoder, ScaleTypeFromString(cfg.scale_filter));
+		}
+		obs_log(LOG_INFO, "[sync] %s: %ux%u -> %ux%u (%s), %s quality %d, %s, %s", x->label.c_str(), base_cx,
+			base_cy, cx, cy, cfg.scale_filter.c_str(), id.c_str(), cfg.quality, x->format->id,
 			cfg.exact ? "frame-exact" : "B-frames allowed");
 	} else {
 		x->format = resolve_format(cfg, main_format, nullptr);
@@ -388,11 +469,14 @@ void SyncSession::RawFrameAfterMain(void *param, struct video_data *frame)
 	const int total = obs_output_get_total_frames(self->main_output);
 	if (total == 0) {
 		self->raw_seen_zero = true; // counter reset: the recording is starting
+		self->raw_decided_ts.store(frame->timestamp, std::memory_order_release);
 		return;
 	}
 	const bool fresh = self->raw_seen_zero || total != self->raw_stale_total;
-	if (!fresh)
+	if (!fresh) {
+		self->raw_decided_ts.store(frame->timestamp, std::memory_order_release);
 		return; // previous recording's count
+	}
 	if (total > 1)
 		obs_log(LOG_WARNING, "[sync] the recording already has %d frames; extra outputs start late", total);
 
@@ -403,7 +487,7 @@ void SyncSession::RawFrameAfterMain(void *param, struct video_data *frame)
 	/* Our encoders are appended behind this probe and get this frame too. */
 	int begun = 0;
 	for (auto &x : self->extras) {
-		if (!x->started)
+		if (!x->started || x->on_mix)
 			continue;
 		if (SyncMuxBegin(x->output)) {
 			x->begun = true;
@@ -427,6 +511,7 @@ void SyncSession::OnMainActivate(void *param, calldata_t *)
 	/* On the recording's start thread, right after it connected its video and
 	 * audio inputs: connecting now puts ours in front of its audio input. */
 	auto *self = static_cast<SyncSession *>(param);
+	self->raw_main_activated.store(true, std::memory_order_release);
 	const uint32_t mixers = (uint32_t)obs_output_get_mixers(self->main_output);
 	if (!mixers)
 		return;
@@ -526,6 +611,20 @@ void SyncSession::DisconnectRaw()
 	if (raw_audio_connected) {
 		audio_output_disconnect(raw_audio, raw_audio_mix, RawAudio, this);
 		raw_audio_connected = false;
+	}
+	for (auto &m : raw_mixes) {
+		if (m->connected) {
+			video_output_disconnect(m->video, RawMixFrame, m.get());
+			m->connected = false;
+		}
+		if (m->warm_out) {
+			if (obs_output_active(m->warm_out))
+				obs_output_stop(m->warm_out);
+			obs_output_release(m->warm_out);
+			m->warm_out = nullptr;
+		}
+		obs_encoder_release(m->warm);
+		m->warm = nullptr;
 	}
 }
 

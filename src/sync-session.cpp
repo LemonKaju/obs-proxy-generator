@@ -28,7 +28,7 @@ void ReapFinishedSessions();
 /* Null output: keeps an encoder running (and its encoder group satisfied)    */
 /* when the real output could not be started.                                 */
 
-static const char *NULL_OUTPUT_ID = "obs_proxy_generator_null_output";
+const char *NULL_OUTPUT_ID = "obs_proxy_generator_null_output";
 
 static const char *null_output_name(void *)
 {
