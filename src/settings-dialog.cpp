@@ -1023,6 +1023,20 @@ void SettingsDialog::FitCodecsToFormat()
 
 /* ------------------------------------------------------------------------- */
 
+/* Without a subfolder and a suffix, an output with the recording's file
+ * extension would get the recording's own file name. (At run time the
+ * recording's path is avoided anyway; this keeps the names predictable.) */
+static bool MayCollideWithRecording(const OutputConfig &c)
+{
+	if (c.format == "same")
+		return true;
+	if (c.sync != SyncTarget::Recording)
+		return false;
+	const FormatInfo *f = FindFormat(c.format);
+	const FormatInfo *main = FindFormat(GetMainProfileInfo(SyncTarget::Recording).format);
+	return f && main && strcmp(f->ext, main->ext) == 0;
+}
+
 bool SettingsDialog::Validate(QString &message, int &row)
 {
 	if (work.custom_save_dir && work.save_dir.empty()) {
@@ -1046,7 +1060,7 @@ bool SettingsDialog::Validate(QString &message, int &row)
 			message = T("Settings.Error.NoTracks").arg(name);
 			return false;
 		}
-		if (c.video && c.subdir.empty() && c.suffix.empty() && c.format == "same") {
+		if (c.video && c.subdir.empty() && c.suffix.empty() && MayCollideWithRecording(c)) {
 			message = T("Settings.Error.SameName").arg(name);
 			return false;
 		}

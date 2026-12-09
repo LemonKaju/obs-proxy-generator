@@ -72,6 +72,7 @@ static void null_output_packet(void *, struct encoder_packet *) {}
 /* race, which is harmless.                                                   */
 
 static const char *GATE_ENCODER_ID = "obs_proxy_generator_gate";
+static const char *FAILING_ENCODER_ID = "obs_proxy_generator_test_failing";
 
 static const char *gate_name(void *)
 {
@@ -109,6 +110,15 @@ void RegisterGateEncoder()
 	info.get_video_info = gate_video_info;
 	info.caps = OBS_ENCODER_CAP_INTERNAL;
 	obs_register_encoder(&info);
+
+	/* test hook (tools/test --fail-encoder): an encoder that never
+	 * initializes, used by the output whose preset id is in this variable */
+	if (getenv("OBS_PROXY_GENERATOR_TEST_FAIL_ENCODER")) {
+		struct obs_encoder_info fail = info;
+		fail.id = FAILING_ENCODER_ID;
+		fail.create = [](obs_data_t *, obs_encoder_t *) -> void * { return nullptr; };
+		obs_register_encoder(&fail);
+	}
 }
 
 /* ------------------------------------------------------------------------- */
@@ -305,9 +315,55 @@ void RegisterNullOutput()
 
 /* Always deferred to a later UI event-loop iteration (obs_queue_task(OBS_TASK_UI)
  * runs the task synchronously when already on the UI thread). */
+/* Receiver of everything we run later on the UI thread. Deleting it drops its
+ * posted events and pending timers, which hold functors whose code lives in
+ * this module. Used from any thread (output signals, the probe thread). */
+static std::mutex ui_context_mutex;
+static QObject *ui_context_obj = nullptr;
+
+static QObject *ui_context_locked()
+{
+	if (!ui_context_obj) {
+		ui_context_obj = new QObject();
+		ui_context_obj->moveToThread(QCoreApplication::instance()->thread());
+	}
+	return ui_context_obj;
+}
+
+/* UI thread, plugin shutdown */
+void DestroyUiContext()
+{
+	QObject *obj;
+	{
+		std::lock_guard<std::mutex> lock(ui_context_mutex);
+		obj = ui_context_obj;
+		ui_context_obj = nullptr;
+	}
+	delete obj; // may release the last reference to a session (not under the lock)
+}
+
 void post_to_ui(std::function<void()> fn)
 {
-	QMetaObject::invokeMethod(QCoreApplication::instance(), std::move(fn), Qt::QueuedConnection);
+	std::lock_guard<std::mutex> lock(ui_context_mutex);
+	QMetaObject::invokeMethod(ui_context_locked(), std::move(fn), Qt::QueuedConnection);
+}
+
+void run_later(int ms, std::function<void()> fn)
+{
+	std::lock_guard<std::mutex> lock(ui_context_mutex);
+	QTimer::singleShot(ms, ui_context_locked(), std::move(fn));
+}
+
+void SyncSession::Later(int ms, std::function<void(SyncSession &)> fn)
+{
+	auto call = [self = shared_from_this(), fn = std::move(fn)] {
+		if (!self->torn_down)
+			fn(*self);
+	};
+	if (ms < 0)
+		post_to_ui(std::move(call));
+	else
+		run_later(ms, std::move(call));
 }
 
 void queue_reap()
@@ -321,6 +377,24 @@ uint64_t frame_interval_ns()
 	if (!obs_get_video_info(&ovi) || !ovi.fps_num)
 		return 0;
 	return util_mul_div64(1000000000ULL, ovi.fps_den, ovi.fps_num);
+}
+
+/* Same file on Windows: separators and ASCII case do not matter. */
+bool SamePath(const std::string &a, const std::string &b)
+{
+	if (a.empty() || a.size() != b.size())
+		return false;
+	for (size_t i = 0; i < a.size(); i++) {
+		char ca = a[i] == '\\' ? '/' : a[i];
+		char cb = b[i] == '\\' ? '/' : b[i];
+		if (ca >= 'A' && ca <= 'Z')
+			ca = (char)(ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z')
+			cb = (char)(cb - 'A' + 'a');
+		if (ca != cb)
+			return false;
+	}
+	return true;
 }
 
 void split_path(const std::string &path, std::string &dir, std::string &stem, std::string &ext)
@@ -434,6 +508,7 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	auto x = std::make_unique<ExtraOutput>();
 	x->label = cfg.name.empty() ? cfg.preset : cfg.name;
 	x->cfg = cfg;
+	x->target = target;
 	x->stop_ns = &stop_called_ns;
 	const std::string enc_name = "proxy-generator video (" + x->label + ")";
 
@@ -478,6 +553,11 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 		if (cfg.exact && !DisableBFrames(id.c_str(), vs))
 			obs_log(LOG_WARNING, "[sync] %s: unknown encoder '%s', B-frames may break frame matching",
 				x->label.c_str(), id.c_str());
+		const char *fail = getenv("OBS_PROXY_GENERATOR_TEST_FAIL_ENCODER");
+		if (fail && cfg.preset == fail) {
+			obs_log(LOG_WARNING, "[sync] %s: test hook: encoder that fails to initialize", x->label.c_str());
+			id = FAILING_ENCODER_ID;
+		}
 		x->video_encoder = obs_video_encoder_create(id.c_str(), enc_name.c_str(), vs, nullptr);
 		obs_data_release(vs);
 		if (!x->video_encoder)
@@ -514,10 +594,28 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	const std::string out_name = "proxy-generator output (" + x->label + ")";
 	x->output = obs_output_create(SYNC_MUX_OUTPUT_ID, out_name.c_str(), os, nullptr);
 	obs_data_release(os);
-	if (!x->output)
+	if (!x->output) {
+		obs_encoder_release(x->video_encoder);
 		return false;
+	}
 	obs_output_set_video_encoder(x->output, x->video_encoder);
 	SyncMuxSetPlan(x->output, plan);
+
+	/* Initialize the video encoder now, before anything joins the encoder
+	 * group: a member that cannot start would hold back every other member,
+	 * the recording's encoder included (the null fallback output uses the
+	 * same encoder, so it cannot help). An output whose encoder fails here
+	 * is dropped and the recording runs without it. Audio encoders are
+	 * attached later; they are not group members. */
+	if (!obs_output_initialize_encoders(x->output, 0)) {
+		const char *err = obs_output_get_last_error(x->output);
+		obs_log(LOG_ERROR, "[sync] %s: video encoder failed to initialize: %s", x->label.c_str(),
+			err && *err ? err : "(unknown)");
+		NoteFailure(target, x->label, obs_module_text("Notice.EncoderFailed"), err);
+		obs_output_release(x->output);
+		obs_encoder_release(x->video_encoder);
+		return true; // reported; not "failed to create"
+	}
 
 	extras.push_back(std::move(x));
 	return true;
@@ -608,6 +706,7 @@ void SyncSession::ResolveNames(std::string &dir, std::string &stem)
 	std::string ext;
 	dir.clear();
 	stem.clear();
+	main_file_path = main_path;
 	if (!main_path.empty()) {
 		split_path(main_path, dir, stem, ext);
 	} else {
@@ -636,7 +735,7 @@ std::string SyncSession::MakePath(const ExtraOutput &x, const std::string &dir, 
 	const std::string base = sub + "/" + stem + x.cfg.suffix;
 	const std::string ext = std::string(".") + x.format->ext;
 	auto taken = [&](const std::string &p) {
-		if (os_file_exists(p.c_str()))
+		if (os_file_exists(p.c_str()) || SamePath(p, main_file_path))
 			return true;
 		for (auto &o : extras) {
 			if (o.get() != &x && o->path == p)
@@ -670,8 +769,10 @@ bool SyncSession::Prepare()
 	}
 
 	main_video_encoder = FindMainVideoEncoder();
-	if (!main_video_encoder)
+	if (!main_video_encoder) {
+		NoteFailure(target, "", obs_module_text("Notice.NoMainEncoder"), nullptr);
 		return false;
+	}
 
 	struct obs_video_info ovi = {};
 	obs_get_video_info(&ovi);
@@ -686,6 +787,7 @@ bool SyncSession::Prepare()
 		for (const OutputConfig &one : SplitPerTrack(cfg)) {
 			if (!CreateExtra(one, cx, cy)) {
 				obs_log(LOG_ERROR, "[sync] failed to create output '%s'", one.name.c_str());
+				NoteFailure(target, one.name, obs_module_text("Notice.CreateFailed"), nullptr);
 				/* a half-built output is not in `extras`; nothing else to undo */
 			}
 		}
@@ -742,7 +844,7 @@ bool SyncSession::Prepare()
 
 	/* The frontend calls obs_output_start() right after this event returns;
 	 * start our outputs once that has happened. */
-	post_to_ui([self = shared_from_this()] { self->StartExtras(); });
+	Later(-1, [](SyncSession &s) { s.StartExtras(); });
 	return true;
 }
 
@@ -759,12 +861,19 @@ bool SyncSession::CreateGate()
 	obs_encoder_set_scaled_size(g->video_encoder, 64, 36);
 	obs_encoder_set_gpu_scale_type(g->video_encoder, OBS_SCALE_BILINEAR);
 	obs_encoder_set_video(g->video_encoder, obs_get_video());
-	if (!obs_encoder_set_group(g->video_encoder, group)) {
+	g->output = obs_output_create(NULL_OUTPUT_ID, "proxy-generator sync gate output", nullptr, nullptr);
+	if (!g->output) {
 		obs_encoder_release(g->video_encoder);
 		return false;
 	}
-	g->output = obs_output_create(NULL_OUTPUT_ID, "proxy-generator sync gate output", nullptr, nullptr);
 	obs_output_set_video_encoder(g->output, g->video_encoder);
+	/* joins once nothing else can fail: a member that never starts would
+	 * hold back the whole group */
+	if (!obs_output_initialize_encoders(g->output, 0) || !obs_encoder_set_group(g->video_encoder, group)) {
+		obs_output_release(g->output);
+		obs_encoder_release(g->video_encoder);
+		return false;
+	}
 	extras.push_back(std::move(g));
 	return true;
 }
@@ -793,8 +902,7 @@ void SyncSession::StartGate()
 		 * recording). The main output is waiting for its first packet,
 		 * which only arrives now; stop our outputs shortly after. */
 		obs_log(LOG_WARNING, "[sync] recording stopped before sync start; extra outputs will be discarded");
-		QTimer::singleShot(500, QCoreApplication::instance(),
-				   [self = shared_from_this()] { self->StopExtras(false); });
+		Later(500, [](SyncSession &s) { s.StopExtras(false); });
 	}
 }
 
@@ -847,6 +955,7 @@ void SyncSession::StartExtras()
 
 		if (dir.empty()) {
 			obs_log(LOG_WARNING, "[sync] no output directory; %s disabled", x->label.c_str());
+			NoteFailure(target, x->label, obs_module_text("Notice.NoFolder"), nullptr);
 			StartNullFallback(*x);
 		} else if (obs_output_start(x->output)) {
 			x->started = true;
@@ -854,6 +963,7 @@ void SyncSession::StartExtras()
 		} else {
 			const char *err = obs_output_get_last_error(x->output);
 			obs_log(LOG_ERROR, "[sync] %s failed to start: %s", x->label.c_str(), err ? err : "(unknown)");
+			NoteFailure(target, x->label, obs_module_text("Notice.StartFailed"), err);
 			StartNullFallback(*x);
 		}
 	}
@@ -866,7 +976,7 @@ void SyncSession::StartExtras()
 	int delay_ms = (int)(frame_interval_ns * 4 / 1000000);
 	if (delay_ms < 100)
 		delay_ms = 100;
-	QTimer::singleShot(delay_ms, QCoreApplication::instance(), [self = shared_from_this()] { self->StartGate(); });
+	Later(delay_ms, [](SyncSession &s) { s.StartGate(); });
 }
 
 void SyncSession::StartNullFallback(ExtraOutput &x)
@@ -890,8 +1000,10 @@ void SyncSession::StopExtras(bool force)
 		if (!x->started)
 			continue;
 		if (raw && !x->begun) {
-			/* prepared but never capturing: closes without a file */
+			/* prepared but never capturing: closes without a file (and
+			 * maybe without a stop signal) */
 			obs_output_force_stop(x->output);
+			x->stopped = true;
 			continue;
 		}
 		obs_output_t *out = obs_output_active(x->output) ? x->output : x->null_output;
@@ -942,9 +1054,13 @@ void SyncSession::OnMainStopping(void *param, calldata_t *)
 	self->StopExtras(false);
 }
 
-void SyncSession::OnExtraStop(void *param, calldata_t *)
+void SyncSession::OnExtraStop(void *param, calldata_t *cd)
 {
 	auto *x = static_cast<ExtraOutput *>(param);
+	const long long code = calldata_int(cd, "code");
+	auto *out = static_cast<obs_output_t *>(calldata_ptr(cd, "output"));
+	if (code != OBS_OUTPUT_SUCCESS && out && out == x->output)
+		NoteFailure(x->target, x->label, obs_module_text("Notice.WriteFailed"), obs_output_get_last_error(out));
 	x->stopped = true;
 	queue_reap();
 }
@@ -1142,8 +1258,8 @@ void SyncSession::OnMainStopped()
 	}
 	/* Our outputs finalize as soon as they have every packet the plan needs;
 	 * if their encoders stall, write what is there after a grace period. */
-	QTimer::singleShot(5000, QCoreApplication::instance(), [self = shared_from_this()] {
-		for (auto &x : self->extras) {
+	Later(5000, [](SyncSession &s) {
+		for (auto &x : s.extras) {
 			if (!x->is_gate && x->output && obs_output_active(x->output))
 				SyncMuxFinalizeNow(x->output);
 		}
@@ -1188,12 +1304,18 @@ void SyncSession::LogSummary()
 
 void SyncSession::Teardown()
 {
+	torn_down = true;
+	probe_cancel = true;
+	if (probe_thread.joinable())
+		probe_thread.join();
 	if (raw)
 		DisconnectRaw();
 	if (signals_connected && main_output) {
 		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "stopping", OnMainStopping,
 					  this);
 		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "activate", OnMainActivate,
+					  this);
+		signal_handler_disconnect(obs_output_get_signal_handler(main_output), "starting", OnMainStarting,
 					  this);
 #if LIBOBS_API_MAJOR_VER >= 31
 		obs_output_remove_packet_callback(main_output, OnMainPacket, this);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,4 +17,4 @@ struct MediaInfo {
 
 /* Reads every packet (no decoding). `fps` converts video timestamps to frame
  * indices. Returns false if FFmpeg is unavailable or the file cannot be read. */
-bool ProbeMedia(const std::string &path, double fps, MediaInfo &out);
+bool ProbeMedia(const std::string &path, double fps, MediaInfo &out, const std::atomic<bool> *cancel = nullptr);

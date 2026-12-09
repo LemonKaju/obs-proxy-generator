@@ -9,9 +9,11 @@
 #include <atomic>
 #include <deque>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 /*
@@ -21,6 +23,7 @@
 struct ExtraOutput {
 	std::string label;
 	OutputConfig cfg;
+	SyncTarget target = SyncTarget::Recording;
 	const FormatInfo *format = nullptr; // resolved container
 
 	obs_output_t *output = nullptr;
@@ -91,6 +94,9 @@ private:
 	void OnMainStoppedRaw();
 	void ResolveRawPlan(int attempt);
 	void ApplyRawPlan(int64_t count, std::vector<int64_t> tail, double audio_span_sec, const char *source);
+	/* counts the recording's packets (non-AVI files); joined on teardown */
+	std::thread probe_thread;
+	std::atomic<bool> probe_cancel{false};
 	void DisconnectRaw();
 	void ResolveAudioStartLocked();
 	void SetAudioStart(uint64_t ts_ns, const char *why);
@@ -118,6 +124,8 @@ private:
 	std::vector<std::unique_ptr<MixWatch>> raw_mixes;
 	std::atomic<uint64_t> raw_decided_ts{0}; // last frame the probe saw the recording not start on
 	std::atomic<bool> raw_main_activated{false};
+	bool raw_main_starting = false; // the recording's "starting" signal was seen
+	static void OnMainStarting(void *param, calldata_t *cd);
 	void SetUpMixWatches();
 	static void RawMixFrame(void *param, struct video_data *frame);
 	video_t *raw_video = nullptr;
@@ -146,6 +154,12 @@ private:
 	uint64_t raw_audio_start_ns = 0;
 
 	SyncSession() = default;
+
+	/* Runs `fn` on the UI thread after `ms` (< 0: next event-loop pass),
+	 * unless the session has been torn down by then. */
+	void Later(int ms, std::function<void(SyncSession &)> fn);
+	bool torn_down = false; // UI thread
+	std::string main_file_path; // the recording's own file ("" if none)
 
 	obs_encoder_t *FindMainVideoEncoder();
 	bool CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_t base_cy);

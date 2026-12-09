@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "config.hpp"
 #include "coreaudio-aac.hpp"
+#include "notices.hpp"
 #include "sync-session.hpp"
 
 #include <cstdlib>
@@ -37,9 +38,31 @@ void RegisterAnchorEncoder();
 void RegisterObserverOutput();
 void RegisterKeeperOutput();
 void OpenSettingsDialog();
+void DestroyUiContext();
 
 /* Accessed on the UI thread only. */
 static std::vector<std::shared_ptr<SyncSession>> sessions;
+/* between the *_STARTING and *_STOPPED events */
+static bool main_running[2] = {false, false};
+
+static size_t target_index(SyncTarget target)
+{
+	return target == SyncTarget::Streaming ? 1 : 0;
+}
+
+/* Problems are shown once the recording/stream and our outputs are done. */
+static void show_notices()
+{
+	for (SyncTarget t : {SyncTarget::Recording, SyncTarget::Streaming}) {
+		if (main_running[target_index(t)])
+			continue;
+		bool live = false;
+		for (auto &s : sessions)
+			live |= s->Target() == t;
+		if (!live)
+			ShowPendingNotices(t);
+	}
+}
 
 void ReapFinishedSessions()
 {
@@ -51,6 +74,7 @@ void ReapFinishedSessions()
 			++it;
 		}
 	}
+	show_notices();
 }
 
 static void teardown_all()
@@ -60,6 +84,9 @@ static void teardown_all()
 		s->Teardown();
 	}
 	sessions.clear();
+	/* drop pending UI callbacks while this module's code is still loaded */
+	DestroyUiContext();
+	ClearNotices();
 }
 
 static void start_session(SyncTarget target)
@@ -70,6 +97,7 @@ static void start_session(SyncTarget target)
 			s->ForceStopAndWait(2000000000ULL);
 	}
 	ReapFinishedSessions();
+	main_running[target_index(target)] = true;
 
 	const PluginConfig &cfg = GlobalConfig();
 	if (!cfg.enabled)
@@ -91,6 +119,7 @@ static void start_session(SyncTarget target)
 
 static void main_stopped(SyncTarget target)
 {
+	main_running[target_index(target)] = false;
 	for (auto &s : sessions) {
 		if (s->Target() == target)
 			s->OnMainStopped();

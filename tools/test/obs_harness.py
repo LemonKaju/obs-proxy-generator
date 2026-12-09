@@ -192,7 +192,7 @@ def output_entry(spec: str) -> dict:
 
 def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: str,
               outputs: list[str], main_split: bool = False, rec_tracks: int = 1,
-              main_encoder: str = "obs_x264", url: str = "", save_dir: str = "") -> None:
+              main_encoder: str = "obs_x264", url: str = "", save_dir: str = "", lang: str = "") -> None:
     mode, fmt, quality = VARIANTS[variant]
     cfg = obs_root / "config" / "obs-studio"
     major, minor, patch = obs_version(obs_root)
@@ -207,6 +207,10 @@ def configure(obs_root: Path, rec_dir: Path, variant: str, fps: int, password: s
     }
     general = {"EnableAutoUpdates": "false", "InfoIncrement": -1, "Pre33.0Migrated": "true",
                "LastVersion": (major << 24) | (minor << 16) | patch}
+    if lang:
+        # OBS UI language (global.ini up to 30, user.ini from 31; set in both)
+        general["Language"] = lang
+        user["General"]["Language"] = lang
     if major < 31:
         # OBS 30 keeps profile / window settings in global.ini (user.ini is 31+)
         general["FirstRun"] = "true"
@@ -565,6 +569,10 @@ def main() -> int:
                     help="enable OBS's automatic file splitting (advanced mode)")
     ap.add_argument("--url", default="", help="custom FFmpeg output URL (adv-ffmpeg-url)")
     ap.add_argument("--save-dir", default="", help="plugin save folder (custom_save_dir)")
+    ap.add_argument("--lang", default="", help="OBS UI language (e.g. zh-CN, zh-TW, ko-KR, en-US, de-DE)")
+    ap.add_argument("--fail-encoder", default="",
+                    help="preset id whose video encoder is made to fail initializing (test hook); "
+                         "its file must not appear, the others and the recording must be intact")
     ap.add_argument("--outputs", default="proxy",
                     help="comma-separated presets to configure (proxy,540,720,wav,flac)")
     args = ap.parse_args()
@@ -579,16 +587,19 @@ def main() -> int:
     password = secrets.token_urlsafe(18)
     outputs = [o.strip() for o in args.outputs.split(",") if o.strip()]
     configure(obs_root, rec_dir, args.variant, args.fps, password, outputs, args.main_split, args.rec_tracks,
-              args.main_encoder, args.url, args.save_dir.replace("\\", "/"))
+              args.main_encoder, args.url, args.save_dir.replace("\\", "/"), args.lang)
     deploy_plugin(obs_root, args.build_dir, args.layout)
 
     exe = obs_root / "bin" / "64bit" / "obs64.exe"
     if args.ui_shot:
         return ui_shot(exe, args.ui_shot, args.ui_row, args.ui_scroll)
+    env = dict(os.environ)
+    if args.fail_encoder:
+        env["OBS_PROXY_GENERATOR_TEST_FAIL_ENCODER"] = args.fail_encoder
     proc = subprocess.Popen(
         [str(exe), "--portable", "--multi", "--disable-shutdown-check", "--disable-updater",
          "--disable-missing-files-check"],
-        cwd=exe.parent,
+        cwd=exe.parent, env=env,
     )
     results = []
     try:
@@ -671,6 +682,12 @@ def main() -> int:
                 results.append(False)
                 continue
             m = probe(main_path)
+            if args.fail_encoder:
+                # the recording itself must not be held back by the failed output
+                ok = m["frames"] > 0 and abs(m["frames"] / args.fps - dur) < 1.0
+                print(f"[{i}] recording {m['frames']}f for a {dur:.2f}s clip -> {'OK' if ok else 'BROKEN'}",
+                      flush=True)
+                results.append(ok)
             if m["a_dur"] is not None and (raw_main or m["a_dur"] != m["a_dur"]):
                 # AVI has no audio duration field, and ffmpeg_output's AAC
                 # duration tag counts the encoder priming: use the end of the
@@ -722,6 +739,14 @@ def main() -> int:
                         results.append(same)
                     continue
                 path = output_path_for(main_path, preset)
+                if preset == args.fail_encoder:
+                    # its encoder never initializes: dropped, no file
+                    time.sleep(1)
+                    gone = not Path(path).exists()
+                    print(f"[{i}] {preset}: encoder made to fail -> "
+                          f"{'no file (OK)' if gone else 'UNEXPECTED FILE ' + path}", flush=True)
+                    results.append(gone)
+                    continue
                 if not wait_file_stable(path):
                     print(f"[{i}] {preset}: missing/unfinished {path}")
                     results.append(False)

@@ -38,6 +38,7 @@
 #include <QCoreApplication>
 #include <QTimer>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -152,8 +153,10 @@ bool SyncSession::PrepareRaw()
 	MainVideoSize(target, cx, cy);
 	for (auto &cfg : configs) {
 		for (const OutputConfig &one : SplitPerTrack(cfg)) {
-			if (!CreateExtraRaw(one, cx, cy))
+			if (!CreateExtraRaw(one, cx, cy)) {
 				obs_log(LOG_ERROR, "[sync] failed to create output '%s'", one.name.c_str());
+				NoteFailure(target, one.name, obs_module_text("Notice.CreateFailed"), nullptr);
+			}
 		}
 	}
 	if (extras.empty())
@@ -165,11 +168,13 @@ bool SyncSession::PrepareRaw()
 	/* Must be connected before the recording's input (it is not started yet). */
 	if (!video_output_connect(raw_video, nullptr, RawFrameFirst, this)) {
 		obs_log(LOG_ERROR, "[sync] could not watch video frames; extra outputs not started");
+		NoteFailure(target, "", obs_module_text("Notice.NoWatch"), nullptr);
 		return false;
 	}
 	raw_first_connected = true;
 
 	signal_handler_t *sh = obs_output_get_signal_handler(main_output);
+	signal_handler_connect(sh, "starting", OnMainStarting, this);
 	signal_handler_connect(sh, "activate", OnMainActivate, this);
 	signal_handler_connect(sh, "stopping", OnMainStopping, this);
 	signals_connected = true;
@@ -190,11 +195,12 @@ bool SyncSession::PrepareRaw()
 		if (!x->started) {
 			const char *err = obs_output_get_last_error(x->output);
 			obs_log(LOG_ERROR, "[sync] %s failed to start: %s", x->label.c_str(), err ? err : "(unknown)");
+			NoteFailure(target, x->label, obs_module_text("Notice.StartFailed"), err);
 		}
 	}
 
 	SetUpMixWatches();
-	post_to_ui([self = shared_from_this()] { self->StartExtrasRaw(); });
+	Later(-1, [](SyncSession &s) { s.StartExtrasRaw(); });
 	return true;
 }
 
@@ -253,8 +259,12 @@ void SyncSession::RawMixFrame(void *param, struct video_data *frame)
 		return; // the recording cannot have taken a frame yet
 
 	/* Mixes have video threads of their own: wait until the recording's
-	 * thread has decided about this timestamp (bounded). */
-	const uint64_t deadline = os_gettime_ns() + 200000000ULL;
+	 * thread has decided about this timestamp. Bounded to about two frames:
+	 * OBS's own outputs may share this mix (same scaled size) and wait too.
+	 * Only frames between the recording's activation and its first frame
+	 * get here. */
+	const uint64_t interval = self->frame_interval_ns ? self->frame_interval_ns : 16666667ULL;
+	const uint64_t deadline = os_gettime_ns() + std::max<uint64_t>(interval * 2, 20000000ULL);
 	while (!self->raw_started.load(std::memory_order_acquire) &&
 	       self->raw_decided_ts.load(std::memory_order_acquire) < ts && os_gettime_ns() < deadline)
 		os_sleep_ms(1);
@@ -281,6 +291,7 @@ bool SyncSession::CreateExtraRaw(const OutputConfig &cfg, uint32_t base_cx, uint
 	auto x = std::make_unique<ExtraOutput>();
 	x->label = cfg.name.empty() ? cfg.preset : cfg.name;
 	x->cfg = cfg;
+	x->target = target;
 	x->stop_ns = &stop_called_ns;
 	const std::string enc_name = "proxy-generator video (" + x->label + ")";
 
@@ -418,8 +429,24 @@ void SyncSession::AttachAudioRaw(ExtraOutput &x)
 	obs_data_release(as);
 }
 
+void SyncSession::OnMainStarting(void *param, calldata_t *)
+{
+	static_cast<SyncSession *>(param)->raw_main_starting = true; // inside obs_output_start (UI thread)
+}
+
 void SyncSession::StartExtrasRaw()
 {
+	/* Queued right after obs_output_start(): "starting" is signaled inside
+	 * it on success. (ffmpeg_output only becomes active later, on its own
+	 * thread; if that fails, the stop event ends the session.) */
+	if (!raw_main_starting) {
+		obs_log(LOG_WARNING, "[sync] main output did not start; extra outputs not started");
+		main_stopped = true;
+		DisconnectRaw();
+		StopExtras(true);
+		queue_reap();
+		return;
+	}
 	std::string dir, stem;
 	ResolveNames(dir, stem);
 	if (main_info.to_url)
@@ -428,9 +455,12 @@ void SyncSession::StartExtrasRaw()
 		if (!x->started)
 			continue;
 		x->path = MakePath(*x, dir, stem);
-		if (dir.empty() || !SyncMuxOpen(x->output, x->path))
+		if (dir.empty() || !SyncMuxOpen(x->output, x->path)) {
 			obs_log(LOG_ERROR, "[sync] %s: cannot write '%s'", x->label.c_str(), x->path.c_str());
-		else
+			NoteFailure(target, x->label,
+				    obs_module_text(dir.empty() ? "Notice.NoFolder" : "Notice.StartFailed"),
+				    obs_output_get_last_error(x->output));
+		} else
 			obs_log(LOG_INFO, "[sync] %s will be written to %s", x->label.c_str(), x->path.c_str());
 	}
 }
@@ -663,8 +693,7 @@ void SyncSession::ResolveRawPlan(int attempt)
 		}
 		if (attempt < 15) {
 			/* finalized once the recording's output has fully stopped */
-			QTimer::singleShot(200, QCoreApplication::instance(),
-					   [self = shared_from_this(), attempt] { self->ResolveRawPlan(attempt + 1); });
+			Later(200, [attempt](SyncSession &s) { s.ResolveRawPlan(attempt + 1); });
 			return;
 		}
 		obs_log(LOG_WARNING, "[sync] could not read the length of '%s'", path.c_str());
@@ -677,24 +706,34 @@ void SyncSession::ResolveRawPlan(int attempt)
 			struct obs_video_info ovi = {};
 			obs_get_video_info(&ovi);
 			const double fps = ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 0.0;
-			auto self = shared_from_this();
-			std::thread([self, path, fps] {
+			/* The thread holds no reference: Teardown cancels and joins it
+			 * (also when OBS shuts down), and the result is only applied
+			 * if the session is still alive then. */
+			std::weak_ptr<SyncSession> weak = weak_from_this();
+			const std::atomic<bool> *cancel = &probe_cancel;
+			if (probe_thread.joinable())
+				probe_thread.join();
+			probe_thread = std::thread([weak, path, fps, cancel] {
 				MediaInfo info;
-				const bool ok = ProbeMedia(path, fps, info) && info.frames > 0;
-				post_to_ui([self, ok, info] {
+				const bool ok = ProbeMedia(path, fps, info, cancel) && info.frames > 0;
+				if (cancel->load())
+					return;
+				post_to_ui([weak, ok, info] {
+					auto self = weak.lock();
+					if (!self || self->torn_down)
+						return;
 					if (ok)
 						self->ApplyRawPlan(info.frames, info.tail, info.audio_span_sec,
 								   "counted in the file");
 					else
 						self->ApplyRawPlan(-1, {}, -1.0, "estimated (file not readable)");
 				});
-			}).detach();
+			});
 			return;
 		}
 		if (size <= 0 && attempt < 25) {
 			/* still open while the recording's output finalizes it */
-			QTimer::singleShot(200, QCoreApplication::instance(),
-					   [self = shared_from_this(), attempt] { self->ResolveRawPlan(attempt + 1); });
+			Later(200, [attempt](SyncSession &s) { s.ResolveRawPlan(attempt + 1); });
 			return;
 		}
 		obs_log(LOG_WARNING, "[sync] '%s' is %s; length estimated", path.c_str(),
@@ -745,8 +784,8 @@ void SyncSession::ApplyRawPlan(int64_t count, std::vector<int64_t> tail, double 
 		if (x->begun)
 			SyncMuxPlanUpdated(x->output);
 	}
-	QTimer::singleShot(5000, QCoreApplication::instance(), [self = shared_from_this()] {
-		for (auto &x : self->extras) {
+	Later(5000, [](SyncSession &s) {
+		for (auto &x : s.extras) {
 			if (x->output && obs_output_active(x->output))
 				SyncMuxFinalizeNow(x->output);
 		}

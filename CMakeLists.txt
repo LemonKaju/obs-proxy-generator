@@ -49,6 +49,8 @@ target_sources(
     src/settings-dialog.cpp
     src/media-probe.cpp
     src/media-probe.hpp
+    src/notices.cpp
+    src/notices.hpp
     src/sync-session.cpp
     src/sync-session-raw.cpp
     src/sync-session.hpp

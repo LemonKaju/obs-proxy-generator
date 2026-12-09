@@ -68,7 +68,7 @@ try {
             Copy-Item (Join-Path $repo 'data\locale\*.ini') $loc
             Copy-Item (Join-Path $repo 'LICENSE') $stage
             $tmpl = if ($newLayout) { $templates["${kind}_new"] } else { $templates[$kind] }
-            $txt = $tmpl.Replace('@TITLE@', $t.title).Replace('@REQ@', $t.req) -replace "`r?`n", "`r`n"
+            $txt = $tmpl.Replace('@TITLE@', $t.title).Replace('@REQ@', $t.req).Replace('@VERSION@', $version) -replace "`r?`n", "`r`n"
             [IO.File]::WriteAllText((Join-Path $stage 'はじめにお読みください.txt'), $txt, $utf8bom)
 
             $zip = Join-Path $dist "$zipName.zip"

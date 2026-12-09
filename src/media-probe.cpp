@@ -99,7 +99,7 @@ const Api &api()
 }
 } // namespace
 
-bool ProbeMedia(const std::string &path, double fps, MediaInfo &out)
+bool ProbeMedia(const std::string &path, double fps, MediaInfo &out, const std::atomic<bool> *cancel)
 {
 	const Api &a = api();
 	if (!a.ok || fps <= 0.0) {
@@ -121,7 +121,7 @@ bool ProbeMedia(const std::string &path, double fps, MediaInfo &out)
 	std::vector<int64_t> pts;
 	int64_t a_first = INT64_MAX, a_end = INT64_MIN;
 	Packet *pkt = a.packet_alloc();
-	while (pkt && a.read_frame(ctx, pkt) >= 0) {
+	while (pkt && !(cancel && cancel->load(std::memory_order_relaxed)) && a.read_frame(ctx, pkt) >= 0) {
 		if (pkt->stream_index == vi) {
 			pts.push_back(pkt->pts != NOPTS ? pkt->pts : pkt->dts);
 		} else if (pkt->stream_index == ai && pkt->pts != NOPTS) {
