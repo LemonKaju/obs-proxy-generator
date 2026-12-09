@@ -57,7 +57,6 @@ OutputConfig &OutputConfig::operator=(const OutputConfig &o)
 	audio_bitrate = o.audio_bitrate;
 	audio_vbr_quality = o.audio_vbr_quality;
 	audio_tracks_auto = o.audio_tracks_auto;
-	audio_split_tracks = o.audio_split_tracks;
 	audio_tracks = o.audio_tracks;
 	return *this;
 }
@@ -95,7 +94,6 @@ obs_data_t *OutputConfig::ToData() const
 	obs_data_set_int(d, "audio_bitrate", audio_bitrate);
 	obs_data_set_int(d, "audio_vbr_quality", audio_vbr_quality);
 	obs_data_set_bool(d, "audio_tracks_auto", audio_tracks_auto);
-	obs_data_set_bool(d, "audio_split_tracks", audio_split_tracks);
 	obs_data_set_int(d, "audio_tracks", audio_tracks);
 	return d;
 }
@@ -149,7 +147,11 @@ OutputConfig OutputConfig::FromData(obs_data_t *d)
 	if (!c.audio_tracks)
 		c.audio_tracks = 1;
 	c.audio_tracks_auto = flag("audio_tracks_auto", def.audio_tracks_auto);
-	c.audio_split_tracks = flag("audio_split_tracks", def.audio_split_tracks);
+	/* Up to 0.2.1 WAV/FLAC had "all tracks in one file (.mka)". That is now
+	 * the Matroska Audio format itself (WAV/FLAC always write one file per
+	 * track), so such settings move to it. */
+	if (!flag("audio_split_tracks", true) && (c.format == "wav" || c.format == "flac"))
+		c.format = "mka";
 	return c;
 }
 

@@ -485,7 +485,7 @@ std::vector<OutputConfig> SyncSession::SplitPerTrack(const OutputConfig &cfg)
 	const FormatInfo *f = FindFormat(cfg.format == "same" ? main_format : cfg.format);
 	const uint32_t tracks = cfg.EffectiveAudioTracks();
 	const bool multi = (tracks & (tracks - 1)) != 0;
-	if (cfg.video || !cfg.audio || cfg.audio_codec == "same" || !cfg.audio_split_tracks || !f ||
+	if (cfg.video || !cfg.audio || cfg.audio_codec == "same" || !f ||
 	    !FormatSingleAudioTrack(*f) || !multi) {
 		out.push_back(cfg);
 		return out;

@@ -57,9 +57,6 @@ struct OutputConfig {
 	/* true: use the tracks OBS's recording (or stream, per `sync`) uses
 	 * with the profile active when it starts; false: `audio_tracks`. */
 	bool audio_tracks_auto = true;
-	/* WAV/FLAC hold one audio track: with several tracks write one file per
-	 * track (true, default) or all tracks in one Matroska audio file. */
-	bool audio_split_tracks = true;
 	uint32_t audio_tracks = 1; // bitmask of mixers (manual setting)
 
 	/* The tracks this output records right now. */

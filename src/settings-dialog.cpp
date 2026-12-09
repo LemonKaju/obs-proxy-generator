@@ -449,14 +449,12 @@ void SettingsDialog::BuildEditor()
 		if (!cc.subdir.empty())
 			p += "/" + utf8(cc.subdir);
 		p += "/" + T("Settings.RecordingName") + utf8(cc.suffix);
-		/* WAV/FLAC with several tracks: per-track files or one .mka */
+		/* WAV/FLAC with several tracks: one file per track */
 		const uint32_t tracks = cc.EffectiveAudioTracks();
 		const bool multi = !cc.video && cc.audio && cc.audio_codec != "same" && FormatSingleAudioTrack(*fmt) &&
 				   (tracks & (tracks - 1)) != 0;
-		if (multi && cc.audio_split_tracks)
+		if (multi)
 			p += "_Track1, _Track2 ... ." + QString::fromUtf8(fmt->ext);
-		else if (multi)
-			p += ".mka";
 		else
 			p += "." + QString::fromUtf8(fmt->ext);
 		preview->setText(p);
@@ -946,18 +944,10 @@ QWidget *SettingsDialog::BuildAudioGroup(OutputConfig &c, const FormatInfo *fmt)
 		f->addRow(QString(), note);
 	}
 
-	/* WAV/FLAC can hold only one track. */
+	/* WAV/FLAC can hold only one track: several tracks become one file per
+	 * track (one file with all tracks = the Matroska Audio format). */
 	if (!c.video && FormatSingleAudioTrack(*fmt)) {
-		auto *multi = new QComboBox();
-		multi->addItem(T("Settings.TracksSeparateFiles"), true);
-		multi->addItem(T("Settings.TracksOneFile"), false);
-		multi->setCurrentIndex(c.audio_split_tracks ? 0 : 1);
-		connect(multi, &QComboBox::currentIndexChanged, this, [this, multi](int) {
-			Cur().audio_split_tracks = multi->currentData().toBool();
-			ScheduleEditorRebuild();
-		});
-		f->addRow(T("Settings.TracksMultiple"), multi);
-		auto *note = new QLabel(T(c.audio_split_tracks ? "Settings.TracksSeparateNote" : "Settings.TracksOneFileNote"));
+		auto *note = new QLabel(T("Settings.TracksSeparateNote"));
 		note->setWordWrap(true);
 		f->addRow(QString(), note);
 	}

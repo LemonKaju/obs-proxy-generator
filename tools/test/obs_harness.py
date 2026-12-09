@@ -172,7 +172,7 @@ def obs_version(obs_root: Path) -> tuple[int, int, int]:
 
 
 def output_entry(spec: str) -> dict:
-    """"wav" -> preset only; "wav:onefile" -> all tracks in one file (.mka)."""
+    """"wav" -> preset only; "wav:onefile" -> 0.2.1-style "all tracks in one file", now migrated to .mka."""
     preset, _, opt = spec.partition(":")
     entry = {"preset": preset, "name": preset}
     if opt == "onefile":
@@ -699,8 +699,6 @@ def main() -> int:
                     # all tracks in one Matroska audio file
                     path = str(Path(main_path).with_suffix(".mka"))
                     ntracks = max(1, bin(args.rec_tracks & 63).count("1"))
-                    if ntracks == 1 and opt == "onefile":
-                        path = str(Path(main_path).with_suffix(AUDIO_ONLY[preset]))
                     if not wait_file_stable_audio(path):
                         print(f"[{i}] {spec}: missing/unfinished {path}")
                         results.append(False)
