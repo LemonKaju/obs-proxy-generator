@@ -588,7 +588,7 @@ bool SyncSession::CreateExtra(const OutputConfig &cfg, uint32_t base_cx, uint32_
 	obs_data_set_bool(os, "audio_only", !cfg.video);
 	obs_data_set_bool(os, "exact", cfg.exact || !cfg.video);
 	/* A frame-exact video output is never split: a part could not match the
-	 * recording. (Audio-only outputs may split, e.g. WAV at 4 GiB.) */
+	 * recording. (Audio-only outputs may split, e.g. WAV at 4 GiB if the user asks.) */
 	const bool may_split = cfg.split && cfg.split_mb > 0 && !(cfg.video && cfg.exact);
 	obs_data_set_int(os, "split_bytes", may_split ? cfg.split_mb * 1024 * 1024 : 0);
 	const std::string out_name = "proxy-generator output (" + x->label + ")";

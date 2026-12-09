@@ -497,6 +497,11 @@ void SettingsDialog::BuildEditor()
 	sh->addWidget(split_mb);
 	sh->addStretch();
 	gf->addRow(T("Settings.SplitFile"), split_row);
+	if (c.format == "wav") {
+		auto *note = new QLabel(T("Settings.WavRf64Note"));
+		note->setWordWrap(true);
+		gf->addRow(QString(), note);
+	}
 	if (split_locked) {
 		auto *note = new QLabel(T("Settings.SplitLocked"));
 		note->setWordWrap(true);

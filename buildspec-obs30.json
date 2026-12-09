@@ -32,7 +32,7 @@
     },
     "name": "obs-proxy-generator",
     "displayName": "Video Proxy Generator",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "author": "Lemon",
     "website": "https://github.com/LemonKaju/obs-proxy-generator",
     "email": "1492310+LemonKaju@users.noreply.github.com"

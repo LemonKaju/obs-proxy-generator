@@ -321,7 +321,9 @@ OutputConfig MakePreset(const std::string &id, uint32_t source_long_side)
 		c.audio_codec = id == "wav" ? "pcm_s16le" : "flac";
 		c.audio_encoder = "auto";
 		c.audio_tracks = MainAudioTracks(SyncTarget::Recording);
-		c.split = id == "wav"; // WAV cannot exceed 4 GiB
+		/* WAV is written with rf64=auto: an ordinary WAV up to 4 GiB, RF64
+		 * beyond, so no split by default (4 GiB split stays as an option). */
+		c.split = false;
 		c.split_mb = 4095;
 		return c;
 	}
@@ -379,7 +381,7 @@ const std::vector<FormatInfo> &FormatTable()
 		{"mpegts", "MPEG-TS (.ts)", "ts", "", false, {"h264", "hevc"}, {"aac", "opus"}},
 		{"flv", "FLV (.flv)", "flv", "", false, {"h264"}, {"aac"}},
 		{"webm", "WebM (.webm)", "webm", "", false, {"av1", "vp9", "vp8"}, {"opus"}},
-		{"wav", "WAV (.wav)", "wav", "", true, {}, {"pcm_s16le", "pcm_s24le", "pcm_f32le"}},
+		{"wav", "WAV (.wav)", "wav", "rf64=auto", true, {}, {"pcm_s16le", "pcm_s24le", "pcm_f32le"}},
 		{"flac", "FLAC (.flac)", "flac", "", true, {}, {"flac"}},
 		{"m4a", "MPEG-4 Audio (.m4a)", "m4a", "", true, {}, {"aac", "alac"}},
 		{"mka", "Matroska Audio (.mka)", "mka", "", true, {}, {}},

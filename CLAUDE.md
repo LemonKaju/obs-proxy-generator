@@ -158,7 +158,7 @@ cmake --build --preset windows-x64
   末尾は「メイン音声の終端 = 最後に残したパケットの sys_dts + 1 パケット長」まで。PCM はサンプル単位で切る。
 - FLAC は OBS がエンコーダーを flush しないので STREAMINFO の総サンプル数が 0 のまま → 書き出し後に補完。
 - サイズ分割は ffmpeg-mux の CHANGE_FILE（OBS 本体の分割と同じ手順、2 つ目以降は `_part2` 等）。
-  映像ありで完全一致オンの出力は分割不可（UI で暗転、実行時も split_bytes=0）。音声のみ出力は分割可（WAV 4GB）。
+  映像ありで完全一致オンの出力は分割不可（UI で暗転、実行時も split_bytes=0）。音声のみ出力は分割可。
 - OBS 本体の自動ファイル分割（詳細モード `AdvOut/RecSplitFile`）には非対応。分割位置はメインのキーフレームで
   決まり、追加出力側に同じフレームでキーフレームを強制する API が無いため。追加出力は録画全体で 1 ファイルの
   まま書き、UI に注意表示＋ログに警告を出す。なお分割モードの OBS は各ファイルの音声 dts を 0 起点に詰めるため、
@@ -244,4 +244,8 @@ cmake --build --preset windows-x64
 - 2026-12-01: 既存ファイルとぶつかる保存名は上書きせず ` (2)` を付ける。WAV 分割の 2 つ目以降は `_part2`。
 
 - 2026-12-01: プラグイン名は当初 `obs-proxy-recorder` / "Proxy & Sync Recorder for OBS"。OBS 33 版完成時に `obs-proxy-generator` / "Video Proxy Generator" へ改名（DLL・plugins フォルダ・plugin_config フォルダ・内部 ID・テスト用環境変数 `OBS_PROXY_GENERATOR_*` も同名に統一）。公開時にメールは GitHub の非公開用アドレス、website は GitHub リポジトリ URL（LemonKaju/obs-proxy-generator）に変更（2026-12-06）。
+- 2026-12-10: WAV は ffmpeg-mux の muxer 設定 `rf64=auto` で書く（4GB 以下は先頭に JUNK チャンクが付くだけの通常 WAV、
+  超えたら終了時に RF64 へ書き換え）。WAV プリセットの既定は分割なし（以前は 4095MB で分割）。分割はオプションで残し、
+  設定画面に RF64 の注意を表示。保存済み設定の `split` はそのまま。4.3GB の WAV を obs-ffmpeg-mux に直接流して
+  RF64 ヘッダー・長さ・末尾サンプルを確認済み。
 - 2026-12-01: テンプレート (obsproject/obs-plugintemplate) を取り込み、リモート名は `upstream`。
