@@ -130,6 +130,12 @@ cmake --build --preset windows-x64-obs30
 `tools/test/obs_harness.py` が、ポータブルコピーした OBS を obs-websocket で操作して録画を繰り返し、
 ffprobe で録画と追加出力の総フレーム数・尺・音声を比較します (使い方は CLAUDE.md の「テスト」)。
 
+## コードは AI 製です
+
+Video Proxy Generator のコードと文書は、AI (Anthropic の Claude Code を使用) が書きました。
+LemonKaju が手で書いたコードはありません。LemonKaju は目標を決め、判断をしました。
+(OBS Studio と obsproject/obs-plugintemplate から取り込んだ部分は、それぞれの作者によるものです。)
+
 ## ライセンス
 
 GPL-2.0 ([LICENSE](LICENSE))。OBS Studio と obsproject/obs-plugintemplate のコードを含みます。
