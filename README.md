@@ -134,7 +134,7 @@ ffprobe で録画と追加出力の総フレーム数・尺・音声を比較し
 
 Video Proxy Generator のコードと文書は、AI (Anthropic の Claude Code を使用) が書きました。
 LemonKaju が手で書いたコードはありません。LemonKaju は目標を決め、判断をしました。
-(OBS Studio と obsproject/obs-plugintemplate から取り込んだ部分は、それぞれの作者によるものです。)
+OBS Studio と obsproject/obs-plugintemplate から取り込んだ部分は、それぞれの作者によるものです。
 
 ## ライセンス
 
